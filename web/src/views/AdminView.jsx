@@ -1,0 +1,629 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Plus, Upload, Download, AlertTriangle, Check, Trash2, KeyRound, ImagePlus } from 'lucide-react';
+import { api, compressImageFile, getAdminPassword, setAdminPassword } from '../api.js';
+
+export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) {
+  const [section, setSection] = useState('poses'); // poses | fits | dicts | backup
+  const [pwdInput, setPwdInput] = useState(getAdminPassword());
+  const [poses, setPoses] = useState([]);
+  const [statusFilter, setStatusFilter] = useState('');
+  const [fitScores, setFitScores] = useState([]);
+  const [suggestions, setSuggestions] = useState([]);
+  const [notice, setNotice] = useState('');
+
+  // 新增草稿动作快捷表单
+  const [newPose, setNewPose] = useState({
+    name: '',
+    prop: '空手',
+    source_channel: '原创',
+    shot_type: '半身',
+    focal_length: '50mm',
+    model_directive: '',
+    variant_tip: ''
+  });
+
+  // 新增道具 / 场景元素
+  const [newPropName, setNewPropName] = useState('');
+  const [newSceneName, setNewSceneName] = useState('');
+  const [newSceneTip, setNewSceneTip] = useState('');
+  const [geminiKey, setGeminiKey] = useState('');
+  const [geminiBaseUrl, setGeminiBaseUrl] = useState(health?.geminiBaseUrl || 'https://generativelanguage.googleapis.com');
+
+  const excelInputRef = useRef(null);
+  const [generatePhOnImport, setGeneratePhOnImport] = useState(false);
+
+  async function refreshAdmin() {
+    try {
+      const [poseRes, fitsRes, sugRes] = await Promise.all([
+        api(`/api/admin/poses?size=100${statusFilter ? `&status=${encodeURIComponent(statusFilter)}` : ''}`),
+        api('/api/admin/fit-scores'),
+        api('/api/feedback/suggestions')
+      ]);
+      setPoses(poseRes.items || []);
+      setFitScores(fitsRes || []);
+      setSuggestions(sugRes || []);
+    } catch (e) {
+      setNotice(e.message);
+    }
+  }
+
+  useEffect(() => {
+    refreshAdmin();
+  }, [statusFilter]);
+
+  function flash(msg) {
+    setNotice(msg);
+    setTimeout(() => setNotice(''), 3200);
+  }
+
+  async function handleCreatePose(e) {
+    e.preventDefault();
+    if (!newPose.name.trim()) return;
+    try {
+      const created = await api('/api/admin/poses', { method: 'POST', body: newPose });
+      setNewPose({ name: '', prop: '空手', source_channel: '原创', shot_type: '半身', focal_length: '50mm', model_directive: '', variant_tip: '' });
+      flash(`已新建动作 ${created.id}（无参考图默认存为「草稿」，上传参考图后自动转为「可用」）`);
+      await refreshAdmin();
+      onDataMutated?.();
+    } catch (err) {
+      flash(err.message);
+    }
+  }
+
+  async function handleUploadPoseImage(poseId, file) {
+    if (!file) return;
+    try {
+      const compressed = await compressImageFile(file, 1600, 0.86);
+      const fd = new FormData();
+      fd.append('image', compressed);
+      await api(`/api/admin/poses/${poseId}/images`, { method: 'POST', body: fd });
+      flash(`动作 ${poseId} 参考图已转双档 WebP 并设为「可用」！`);
+      await refreshAdmin();
+      onDataMutated?.();
+    } catch (err) {
+      flash(err.message);
+    }
+  }
+
+  async function handleTogglePoseStatus(pose) {
+    const next = pose.status === '可用' ? '停用' : '可用';
+    try {
+      await api(`/api/admin/poses/${pose.id}`, { method: 'PUT', body: { status: next } });
+      await refreshAdmin();
+      onDataMutated?.();
+    } catch (err) {
+      flash(err.message);
+    }
+  }
+
+  async function handleDeletePose(id) {
+    await api(`/api/admin/poses/${id}`, { method: 'DELETE' });
+    await refreshAdmin();
+    onDataMutated?.();
+  }
+
+  async function handleUpdateFitScore(row, score) {
+    await api('/api/admin/fit-scores', {
+      method: 'PUT',
+      body: { prop_id: row.prop_id, scene_element_id: row.scene_element_id, score, reason: row.reason }
+    });
+    flash(`已更新「${row.prop_name} × ${row.scene_name}」契合分为 ${score}（下次匹配立即生效）`);
+    await refreshAdmin();
+  }
+
+  async function handleExcelImport(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('generate_placeholder', String(generatePhOnImport));
+      const res = await api('/api/admin/import/excel', { method: 'POST', body: fd });
+      flash(
+        `Excel 四表导入成功：动作 ${res.stats.poses} 条、道具 ${res.stats.props} 个、场景 ${res.stats.scenes} 个、契合分 ${res.stats.fitScores} 条！`
+      );
+      await refreshAdmin();
+      onDataMutated?.();
+    } catch (err) {
+      flash(err.message);
+    } finally {
+      e.target.value = '';
+    }
+  }
+
+  async function handleAddProp() {
+    if (!newPropName.trim()) return;
+    await api('/api/admin/props', { method: 'POST', body: { name: newPropName.trim() } });
+    setNewPropName('');
+    flash('已新增道具字典项（选道具界面自动生效，无需改代码）');
+    onDataMutated?.();
+  }
+
+  async function handleAddScene() {
+    if (!newSceneName.trim()) return;
+    await api('/api/admin/scenes', {
+      method: 'POST',
+      body: { name: newSceneName.trim(), standing_tip: newSceneTip.trim() }
+    });
+    setNewSceneName('');
+    setNewSceneTip('');
+    flash('已新增场景元素（AI 识别受控词表已同步更新）');
+    onDataMutated?.();
+  }
+
+  return (
+    <div className="space-y-4 pb-24">
+      {/* 顶部运行状态条与后台口令解锁 */}
+      <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="font-editorial text-lg font-bold text-[#221F1D]">动作库与规则引擎管理后台</h2>
+          <div className="text-xs text-[#6E655E] mt-0.5">
+            可用动作 <b>{health?.poseCount ?? 0}</b> · 草稿 <b>{health?.draftCount ?? 0}</b> · 本地双档 WebP 占用{' '}
+            <b>{health?.mediaMB ?? 0} MB</b> · Gemini API：{health?.geminiConfigured ? '✅ 已连接' : '⚪ 手动选场景降级模式'}
+          </div>
+        </div>
+
+        {health?.adminProtected && (
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-[#E8554D]" />
+            <input
+              type="password"
+              value={pwdInput}
+              onChange={(e) => setPwdInput(e.target.value)}
+              placeholder="输入 ADMIN_PASSWORD"
+              className="min-h-[36px] px-3 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setAdminPassword(pwdInput);
+                refreshAdmin();
+              }}
+              className="min-h-[36px] px-3.5 rounded-full bg-[#221F1D] text-white text-xs font-medium"
+            >
+              解锁
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* 在线配置 GEMINI_API_KEY（自动写入根目录 .env 并热生效，开启现场拍环境照自动识场景） */}
+      <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="text-xs space-y-0.5">
+          <div className="font-bold text-[#221F1D]">
+            📷 现场拍环境照自动识场景（Gemini API 配置 · {health?.geminiConfigured ? '✅ 已启用' : '⚪ 待填入 Key，当前为手动选词表降级模式'}）
+          </div>
+          <div className="text-[#7A716A]">保存后自动写入项目根目录 <code className="px-1 rounded bg-[#FAF7F2]">.env</code> 并即时生效，无需重启服务。</div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+          <input
+            type="password"
+            value={geminiKey}
+            onChange={(e) => setGeminiKey(e.target.value)}
+            placeholder={health?.geminiConfigured ? '已配置 GEMINI_API_KEY（输入新值可覆盖）' : '在此粘贴你的 GEMINI_API_KEY'}
+            className="flex-1 sm:w-64 min-h-[38px] px-3 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs"
+          />
+          <input
+            type="text"
+            value={geminiBaseUrl}
+            onChange={(e) => setGeminiBaseUrl(e.target.value)}
+            placeholder="API 地址（默认官方或填中转地址）"
+            className="flex-1 sm:w-60 min-h-[38px] px-3 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs"
+          />
+          <button
+            type="button"
+            onClick={async () => {
+              await api('/api/admin/gemini-config', {
+                method: 'POST',
+                body: { apiKey: geminiKey || undefined, baseUrl: geminiBaseUrl }
+              });
+              setGeminiKey('');
+              flash('Gemini API 配置已写入 .env 并立即生效！');
+              onDataMutated?.();
+            }}
+            className="min-h-[38px] px-4 rounded-full bg-[#E8554D] text-white text-xs font-semibold shrink-0"
+          >
+            保存启用
+          </button>
+        </div>
+      </div>
+
+      {/* 拍摄反馈触发的契合分调优提示（说明书第 10 节：用户确认后才改表） */}
+      {suggestions.length > 0 && (
+        <div className="rounded-[20px] bg-[#FFF8F1] border border-[#F2D5B0] p-4 space-y-2">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-[#9A5B13]">
+            <AlertTriangle className="w-4 h-4" />
+            实拍反馈归因提醒（检测到以下「道具×场景元素」组合需要人工确认调分）：
+          </div>
+          {suggestions.map((s) => (
+            <div key={`${s.prop_id}-${s.scene_element_id}`} className="flex flex-wrap items-center justify-between gap-2 text-xs bg-white rounded-xl p-2.5 border border-[#F3E2C7]">
+              <span>
+                <b>{s.prop_name} × {s.scene_name}</b>：{s.reason}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  handleUpdateFitScore(
+                    { prop_id: s.prop_id, prop_name: s.prop_name, scene_element_id: s.scene_element_id, scene_name: s.scene_name, reason: '依据实拍反馈确认调整' },
+                    s.suggested_score
+                  )
+                }
+                className="min-h-[32px] px-3 rounded-full bg-[#E8554D] text-white font-semibold inline-flex items-center gap-1"
+              >
+                <Check className="w-3.5 h-3.5" /> 确认改为 {s.suggested_score} 分
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {notice && (
+        <div className="rounded-xl bg-[#FFF4F2] border border-[#F2CECA] px-4 py-2.5 text-xs text-[#B93830] font-medium">
+          {notice}
+        </div>
+      )}
+
+      {/* 二级管理导航标签 */}
+      <div className="flex gap-2 overflow-x-auto no-scrollbar">
+        {[
+          ['poses', '📸 动作主表维护'],
+          ['fits', '🧠 道具×场景契合表'],
+          ['dicts', '📚 道具 & 场景字典'],
+          ['backup', '📦 Excel 四表导入 / 脱敏导出']
+        ].map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            onClick={() => setSection(k)}
+            className={`min-h-[40px] px-4 rounded-full text-xs font-semibold whitespace-nowrap border ${
+              section === k ? 'bg-[#221F1D] text-white border-[#221F1D]' : 'bg-white text-[#4A433D] border-[#E7DFD4]'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {/* 1. 动作主表高密度表格 + 新建草稿 + 传图转正 */}
+      {section === 'poses' && (
+        <div className="space-y-4">
+          <form onSubmit={handleCreatePose} className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 space-y-3">
+            <div className="text-xs font-bold text-[#221F1D]">➕ 快速录入新动作（未传参考图前自动存为「草稿」）</div>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 text-xs">
+              <input
+                type="text"
+                required
+                value={newPose.name}
+                onChange={(e) => setNewPose((p) => ({ ...p, name: e.target.value }))}
+                placeholder="动作名称（如：持伞倚栏低眉）"
+                className="min-h-[38px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E5DDD2]"
+              />
+              <select
+                value={newPose.prop}
+                onChange={(e) => setNewPose((p) => ({ ...p, prop: e.target.value }))}
+                className="min-h-[38px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E5DDD2]"
+              >
+                {(dicts.props || []).map((pr) => (
+                  <option key={pr.id} value={pr.name}>主道具：{pr.name}</option>
+                ))}
+              </select>
+              <select
+                value={newPose.source_channel}
+                onChange={(e) => setNewPose((p) => ({ ...p, source_channel: e.target.value }))}
+                className="min-h-[38px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E5DDD2]"
+              >
+                {['原创', '爆款', '电影', '获奖', '番剧'].map((c) => (
+                  <option key={c} value={c}>频道：{c}</option>
+                ))}
+              </select>
+              <select
+                value={newPose.shot_type}
+                onChange={(e) => setNewPose((p) => ({ ...p, shot_type: e.target.value }))}
+                className="min-h-[38px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E5DDD2]"
+              >
+                {['全身', '半身', '特写'].map((s) => (
+                  <option key={s} value={s}>景别：{s}</option>
+                ))}
+              </select>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+              <input
+                type="text"
+                value={newPose.model_directive}
+                onChange={(e) => setNewPose((p) => ({ ...p, model_directive: e.target.value }))}
+                placeholder="给模特念的一句话动作指令"
+                className="min-h-[38px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E5DDD2]"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={newPose.variant_tip}
+                  onChange={(e) => setNewPose((p) => ({ ...p, variant_tip: e.target.value }))}
+                  placeholder="同场景备选变体微调说明"
+                  className="flex-1 min-h-[38px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E5DDD2]"
+                />
+                <button
+                  type="submit"
+                  className="min-h-[38px] px-4 rounded-xl bg-[#E8554D] text-white font-semibold inline-flex items-center gap-1 shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" /> 保存草稿
+                </button>
+              </div>
+            </div>
+          </form>
+
+          <div className="rounded-[20px] bg-white border border-[#EFEAE2] overflow-hidden">
+            <div className="p-3 border-b border-[#F3EEE6] flex items-center justify-between flex-wrap gap-2 text-xs">
+              <span className="font-semibold">动作列表（共 {poses.length} 条）</span>
+              <div className="flex gap-1.5">
+                {[
+                  ['', '全部状态'],
+                  ['可用', '仅看可用'],
+                  ['草稿', '仅看无图草稿'],
+                  ['停用', '已停用']
+                ].map(([st, lbl]) => (
+                  <button
+                    key={lbl}
+                    type="button"
+                    onClick={() => setStatusFilter(st)}
+                    className={`px-3 py-1 rounded-full border ${
+                      statusFilter === st ? 'bg-[#E8554D] text-white border-[#E8554D]' : 'bg-[#FAF7F2] border-[#E5DDD2]'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#FAF7F2] text-[#6E655E]">
+                  <tr>
+                    <th className="p-3">ID / 缩略图</th>
+                    <th className="p-3">动作名 / 出处</th>
+                    <th className="p-3">道具 / 景别</th>
+                    <th className="p-3">模特口令摘要</th>
+                    <th className="p-3">状态</th>
+                    <th className="p-3">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F5F1EB]">
+                  {poses.map((p) => (
+                    <tr key={p.id} className="hover:bg-[#FAF7F2]/60">
+                      <td className="p-3">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-[#7A716A]">{p.id}</span>
+                          {p.cover?.thumb ? (
+                            <img
+                              src={p.cover.thumb}
+                              alt={p.name}
+                              onClick={() => onOpenPose(p.id)}
+                              className="w-9 h-12 rounded-md object-cover cursor-pointer"
+                            />
+                          ) : (
+                            <span className="px-2 py-1 rounded bg-[#FFF3CD] text-[#856404] text-[10px]">缺参考图</span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="p-3 font-medium">
+                        <button type="button" onClick={() => onOpenPose(p.id)} className="hover:text-[#E8554D] text-left font-semibold">
+                          {p.name}
+                        </button>
+                        <div className="text-[11px] text-[#8A817A]">
+                          {p.source_channel} {p.work_title ? `· 《${p.work_title}》` : ''}
+                        </div>
+                      </td>
+                      <td className="p-3">
+                        {p.prop} · {p.shot_type}
+                      </td>
+                      <td className="p-3 max-w-xs truncate text-[#5E554E]">{p.model_directive}</td>
+                      <td className="p-3">
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                            p.status === '可用'
+                              ? 'bg-[#E8F5E9] text-[#2E7D32]'
+                              : p.status === '草稿'
+                                ? 'bg-[#FFF8E1] text-[#B26A00]'
+                                : 'bg-[#F3F4F6] text-[#6B7280]'
+                          }`}
+                        >
+                          {p.status}
+                        </span>
+                      </td>
+                      <td className="p-3">
+                        <div className="flex items-center gap-2">
+                          <label className="px-2.5 py-1 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] hover:border-[#E8554D] cursor-pointer inline-flex items-center gap-1">
+                            <ImagePlus className="w-3 h-3 text-[#E8554D]" />
+                            传图
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              onChange={(e) => handleUploadPoseImage(p.id, e.target.files?.[0])}
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePoseStatus(p)}
+                            className="px-2.5 py-1 rounded-full bg-[#FAF7F2] border border-[#E5DDD2]"
+                          >
+                            {p.status === '可用' ? '停用' : '启用'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeletePose(p.id)}
+                            className="text-[#A69C93] hover:text-[#DC2626]"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 2. 道具 × 场景契合表在线调分 */}
+      {section === 'fits' && (
+        <div className="rounded-[20px] bg-white border border-[#EFEAE2] overflow-hidden">
+          <div className="p-4 border-b border-[#F3EEE6] text-xs text-[#6E655E]">
+            契合分定义：<b>3 绝配</b> / <b>2 可以</b> / <b>1 一般</b> / <b>0 不搭</b> / <b>-1 冲突（硬筛直接排除）</b>。点击分值立即生效。
+          </div>
+          <div className="overflow-x-auto max-h-[65vh]">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#FAF7F2] sticky top-0">
+                <tr>
+                  <th className="p-3">道具</th>
+                  <th className="p-3">场景元素</th>
+                  <th className="p-3">契合分（点击调整）</th>
+                  <th className="p-3">契合理由</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#F5F1EB]">
+                {fitScores.map((r) => (
+                  <tr key={`${r.prop_id}-${r.scene_element_id}`}>
+                    <td className="p-3 font-semibold">{r.prop_name}</td>
+                    <td className="p-3">{r.scene_name}</td>
+                    <td className="p-3">
+                      <div className="inline-flex gap-1">
+                        {[-1, 0, 1, 2, 3].map((sc) => (
+                          <button
+                            key={sc}
+                            type="button"
+                            onClick={() => handleUpdateFitScore(r, sc)}
+                            className={`w-7 h-7 rounded-full font-mono font-bold border ${
+                              r.score === sc
+                                ? sc === -1
+                                  ? 'bg-[#DC2626] text-white border-[#DC2626]'
+                                  : 'bg-[#E8554D] text-white border-[#E8554D]'
+                                : 'bg-[#FAF7F2] text-[#5E554E] border-[#E5DDD2]'
+                            }`}
+                          >
+                            {sc}
+                          </button>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="p-3 text-[#6E655E]">{r.reason}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* 3. 受控字典管理 */}
+      {section === 'dicts' && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 space-y-3">
+            <h3 className="font-semibold text-sm">道具受控字典（{(dicts.props || []).length} 项）</h3>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={newPropName}
+                onChange={(e) => setNewPropName(e.target.value)}
+                placeholder="新增道具（如：琵琶 / 泡泡机）"
+                className="flex-1 min-h-[38px] px-3 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs"
+              />
+              <button type="button" onClick={handleAddProp} className="min-h-[38px] px-4 rounded-full bg-[#E8554D] text-white text-xs font-semibold">
+                添加
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {(dicts.props || []).map((p) => (
+                <span key={p.id} className="px-3 py-1.5 rounded-full bg-[#FAF7F2] border border-[#EAE2D7] text-xs">
+                  <b>{p.name}</b>（{p.pose_count} 动作）
+                </span>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 space-y-3">
+            <h3 className="font-semibold text-sm">场景元素受控字典（{(dicts.scenes || []).length} 项）</h3>
+            <div className="flex gap-2 flex-wrap">
+              <input
+                type="text"
+                value={newSceneName}
+                onChange={(e) => setNewSceneName(e.target.value)}
+                placeholder="元素名（如：竹筏）"
+                className="w-32 min-h-[38px] px-3 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs"
+              />
+              <input
+                type="text"
+                value={newSceneTip}
+                onChange={(e) => setNewSceneTip(e.target.value)}
+                placeholder="典型站位提示"
+                className="flex-1 min-h-[38px] px-3 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs"
+              />
+              <button type="button" onClick={handleAddScene} className="min-h-[38px] px-4 rounded-full bg-[#E8554D] text-white text-xs font-semibold">
+                添加
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-1.5 max-h-60 overflow-y-auto">
+              {(dicts.scenes || []).map((s) => (
+                <span key={s.id} title={s.standing_tip} className="px-2.5 py-1 rounded-full bg-[#FAF7F2] border border-[#EAE2D7] text-xs">
+                  {s.name}
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 4. Excel 四表导入 / 版权脱敏导出 */}
+      {section === 'backup' && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-5 space-y-3">
+            <h3 className="font-editorial font-bold text-base">📥 导入四表 Excel（兼容《动作库表格模板.xlsx》）</h3>
+            <p className="text-xs text-[#6E655E] leading-relaxed">
+              一次读取「动作主表 / 道具字典 / 场景元素字典 / 道具×场景契合表」四张工作表。按规范，无参考图的新动作默认存为草稿；也可勾选自动生成示意占位图立即测试匹配。
+            </p>
+            <label className="flex items-center gap-2 text-xs text-[#4A433D]">
+              <input
+                type="checkbox"
+                checked={generatePhOnImport}
+                onChange={(e) => setGeneratePhOnImport(e.target.checked)}
+              />
+              对表格中尚无本地图片的新动作自动生成示意占位图并设为「可用」
+            </label>
+            <input ref={excelInputRef} type="file" accept=".xlsx" onChange={handleExcelImport} className="hidden" />
+            <button
+              type="button"
+              onClick={() => excelInputRef.current?.click()}
+              className="min-h-[44px] px-5 rounded-full bg-[#E8554D] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+            >
+              <Upload className="w-4 h-4" /> 选择 .xlsx 四表文件导入
+            </button>
+          </div>
+
+          <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-5 space-y-3">
+            <h3 className="font-editorial font-bold text-base">📤 全库导出与个人自用版权隔离</h3>
+            <p className="text-xs text-[#6E655E] leading-relaxed">
+              严格执行说明书第 11 节版权边界：默认分享导出会自动剔除带「自用标记」的外部参考原图路径与私链，仅保留动作结构、口令与契合表，未来商用替换自有实拍图零返工。
+            </p>
+            <div className="flex flex-wrap gap-2.5">
+              <a
+                href="/api/admin/export/excel"
+                className="min-h-[42px] px-4 rounded-full bg-[#221F1D] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" /> 导出脱敏 Excel 四表
+              </a>
+              <a
+                href="/api/admin/export/json"
+                className="min-h-[42px] px-4 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" /> 导出脱敏 JSON
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,21 @@
+{
+  "_comment": "匹配引擎权重（说明书第 6 节 + v2.1 三维匹配）。修改后无需重启，下一次匹配即生效。",
+  "confidenceThreshold": 0.5,
+  "elementWeightDefault": 1.0,
+  "fitSceneHitBonus": 2,
+  "personalRatingFactor": 0.5,
+  "feedbackFactor": 0.5,
+  "noviceDifficulty3Penalty": 3,
+  "outfitMatchBonus": 1.5,
+  "styleMatchBonus": 1.0,
+  "narrowLongLensPenalty": 1.5,
+  "animePreferenceBonus": 2.0,
+  "animeOutfits": ["Cosplay/幻想", "JK/制服"],
+  "cinemaLightBonus": 1.5,
+  "cinemaLights": ["逆光", "侧光", "夜景灯光"],
+  "cinemaStyles": ["港风", "电影感"],
+  "diversityMaxPerProp": 4,
+  "diversityWindow": 10,
+  "topN": 20,
+  "percent": { "min": 60, "max": 99, "scale": 8 }
+}

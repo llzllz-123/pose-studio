@@ -1,0 +1,24 @@
+{
+  "name": "pose-studio-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "人像拍照动作大全 · 后端（Node.js + 内置 SQLite + sharp 双档 WebP）",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "seed": "node src/seed/seed.js",
+    "seed:reset": "node src/seed/seed.js --reset",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "exceljs": "^4.4.0",
+    "express": "^5.1.0",
+    "multer": "^2.0.2",
+    "sharp": "^0.35.6"
+  }
+}

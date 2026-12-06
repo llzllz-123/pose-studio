@@ -1,0 +1,18 @@
+{
+  "name": "人像拍照动作大全 · 摄影师现场助手",
+  "short_name": "动作大全",
+  "description": "摄影师带模特外拍现场助手：动作大全灵感瀑布流 + 人物×道具×环境三维匹配",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FAF7F2",
+  "theme_color": "#E8554D",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

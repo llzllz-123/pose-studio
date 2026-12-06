@@ -1,0 +1,13 @@
+{
+  "name": "renxiangpaizhao",
+  "version": "2.1.0",
+  "private": true,
+  "description": "人像拍照动作大全 · 摄影师带模特外拍现场助手（动作大全瀑布流 + 人物×道具×环境三维匹配）",
+  "scripts": {
+    "build:web": "npm --prefix web run build",
+    "seed": "npm --prefix server run seed",
+    "seed:reset": "npm --prefix server run seed:reset",
+    "start": "npm --prefix server start",
+    "test": "npm --prefix server test"
+  }
+}
