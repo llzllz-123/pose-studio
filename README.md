@@ -28,7 +28,7 @@
 双击运行根目录下的 **`start-local.bat`**，或在终端执行：
 
 ```powershell
-cd C:\Users\22187\Desktop\renxiangpaizhao
+cd <你的项目目录>
 npm start
 ```
 
@@ -45,7 +45,7 @@ npm test
 ## 三、 开启现场拍照自动识场景 & 本地批量采集工具链
 
 ### 1. 开启「现场拍环境照自动识场景」
-已在项目根目录生成 [.env](file:///C:/Users/22187/Desktop/renxiangpaizhao/.env) 配置文件，你有两种方式填入 `GEMINI_API_KEY`：
+参考根目录 `.env.example` 创建并编辑 `.env` 配置文件，你有两种方式填入 `GEMINI_API_KEY`：
 - **网页端在线配置（免重启）**：打开右上角 **「库管理」**，在顶部 **「现场拍环境照自动识场景（Gemini API 配置）」** 面板直接粘贴 `GEMINI_API_KEY` 点「保存启用」，自动写入 `.env` 并立即生效；
 - **直接编辑文件**：打开根目录 `.env`，在 `GEMINI_API_KEY=` 后填入你的 Key。
 
@@ -76,11 +76,11 @@ npm test
 
 ### 3. 配置 Windows 任务计划程序（每周自动运行一次补图）
 1. **前提**：先进入 `tools\MediaCrawler` 手动扫码登录一次，确保登录态已保存到 `browser_data`（个人自用、低频，不含任何绕过验证码逻辑）。
-2. **命令行一键注册每周日 22:00 自动执行**（以管理员或当前用户在 PowerShell 中运行）：
+2. **命令行一键注册每周日 22:00 自动执行**（以管理员或当前用户在 PowerShell 中运行，将 `<项目绝对路径>` 替换为你的实际目录）：
    ```powershell
-   schtasks /Create /SC WEEKLY /D SUN /ST 22:00 /TN "PoseStudio-CollectMissing" /TR "cmd.exe /c C:\Users\22187\Desktop\renxiangpaizhao\scripts\collect_for_missing.bat xhs" /F
+   schtasks /Create /SC WEEKLY /D SUN /ST 22:00 /TN "PoseStudio-CollectMissing" /TR "cmd.exe /c <项目绝对路径>\scripts\collect_for_missing.bat xhs" /F
    ```
-3. **或在图形界面配置**：打开「任务计划程序」→ 创建基本任务 → 触发器选「每周」→ 操作选「启动程序」，程序填 `C:\Users\22187\Desktop\renxiangpaizhao\scripts\collect_for_missing.bat`，起始于填 `C:\Users\22187\Desktop\renxiangpaizhao`。
+3. **或在图形界面配置**：打开「任务计划程序」→ 创建基本任务 → 触发器选「每周」→ 操作选「启动程序」，程序填 `<项目绝对路径>\scripts\collect_for_missing.bat`，起始于填 `<项目绝对路径>`。
 4. 若某次定时运行提示登录态失效，重新扫码刷新一次即可。
 
 ### 4. 开启云端每日定时自动同步（进水管 A）
@@ -116,6 +116,8 @@ CLOUD_SYNC_LIMIT=30
    docker compose up -d --build
    ```
    启动后可通过 `docker compose ps` 与 `curl https://你的域名/api/health` 验证状态；重启或重建容器时，`/app/server/data` 卷中的数据库与图片不会丢失。
+
+> **版本维护约定**：以后统一只在根目录 `package.json` 维护主版本号（发版时将 `server/package.json`、`web/package.json` 与根版本号保持同步）。
 
 
 

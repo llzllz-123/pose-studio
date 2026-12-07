@@ -1,5 +1,17 @@
 {
-  "_comment": "匹配引擎权重（说明书第 6 节 + v2.1 三维匹配）。修改后无需重启，下一次匹配即生效。",
+  "_comment": {
+    "summary": "匹配引擎权重（说明书第 6 节基础公式 + v2.1 三维匹配扩展项）。修改后无需重启，下一次匹配即生效。",
+    "extensions": {
+      "outfitMatchBonus": "扩展项，非说明书第 6 节原始公式（人物穿搭命中加分）",
+      "styleMatchBonus": "扩展项，非说明书第 6 节原始公式（画面风格命中加分）",
+      "narrowLongLensPenalty": "扩展项，非说明书第 6 节原始公式（空间狭窄且长焦全身机位降权）",
+      "animePreferenceBonus": "扩展项，非说明书第 6 节原始公式（番剧偏好或对应穿搭触发的番剧加分）",
+      "animeOutfits": "扩展项，非说明书第 6 节原始公式（配合 animePreferenceBonus 的穿搭触发列表）",
+      "cinemaLightBonus": "扩展项，非说明书第 6 节原始公式（电影感特定光线+风格命中加分）",
+      "cinemaLights": "扩展项，非说明书第 6 节原始公式（配合 cinemaLightBonus 的光线触发列表）",
+      "cinemaStyles": "扩展项，非说明书第 6 节原始公式（配合 cinemaLightBonus 的风格触发列表）"
+    }
+  },
   "confidenceThreshold": 0.5,
   "elementWeightDefault": 1.0,
   "fitSceneHitBonus": 2,

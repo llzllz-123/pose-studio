@@ -1,6 +1,6 @@
 {
   "name": "pose-studio-server",
-  "version": "0.1.0",
+  "version": "2.1.0",
   "private": true,
   "description": "人像拍照动作大全 · 后端（Node.js + 内置 SQLite + sharp 双档 WebP）",
   "type": "module",
