@@ -5,6 +5,7 @@ import { config } from './config.js';
 import { getDb } from './db.js';
 import { apiRouter } from './routes/api.js';
 import { adminRouter } from './routes/admin.js';
+import { startCloudSyncScheduler } from './services/schedulerService.js';
 
 export function createApp() {
   getDb(); // 确保 SQLite 建表就绪
@@ -43,6 +44,7 @@ export function createApp() {
 
 if (import.meta.url === `file://${process.argv[1].replace(/\\/g, '/')}` || process.argv[1]?.endsWith('index.js')) {
   const app = createApp();
+  startCloudSyncScheduler();
   app.listen(config.port, config.host, () => {
     console.log(`✨ 人像拍照动作大全服务已启动 -> http://127.0.0.1:${config.port}`);
   });

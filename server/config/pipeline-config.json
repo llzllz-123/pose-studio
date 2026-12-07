@@ -1,0 +1,18 @@
+{
+  "_comment": "自动更新动作图片管线可调参数。修改后无需重启服务，下次流水线执行即生效。",
+  "dedupMaxHamming": 5,
+  "minWidth": 360,
+  "minHeight": 360,
+  "maxAspectRatio": 3.5,
+  "minSharpness": 18,
+  "minPoseClarityScore": 3,
+  "minQualityScore": 2.5,
+  "matchHighThreshold": 65,
+  "matchMidThreshold": 40,
+  "maxCandidatesPerPose": 5,
+  "cooldownDays": 7,
+  "workerConcurrency": 2,
+  "cloudSyncEnabled": false,
+  "cloudSyncHour": 3,
+  "cloudSyncLimitPerSource": 30
+}

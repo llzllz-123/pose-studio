@@ -1,20 +1,8 @@
-import fs from 'node:fs';
 import { getDb, tx, parseJson } from '../db.js';
-import { processImage, hamming, removeMedia, mediaAbsPath, placeholderSvg } from './imageService.js';
-import { generatePoseDraft } from './aiGateway.js';
-
-/** 检查 dHash 是否与已入库或待审池图片重复（汉明距离 <= 5 视为重复） */
-function findDuplicateHash(phash) {
-  if (!phash) return null;
-  const db = getDb();
-  for (const r of db.prepare(`SELECT pose_id, phash FROM pose_images WHERE phash <> ''`).all()) {
-    if (hamming(phash, r.phash) <= 5) return { where: 'poses', id: r.pose_id };
-  }
-  for (const r of db.prepare(`SELECT id, phash FROM discovery_inbox WHERE phash <> '' AND review_status = '待审'`).all()) {
-    if (hamming(phash, r.phash) <= 5) return { where: 'inbox', id: r.id };
-  }
-  return null;
-}
+import { loadPipelineConfig } from '../config.js';
+import { placeholderSvg } from './imageService.js';
+import { runPipelineForBuffer, rejectInboxItem, validateSourceMetadata } from './pipelineService.js';
+import { syncMissingQueueTasks, buildCloudSyncPlan } from './missingQueueService.js';
 
 async function fetchBufferWithTimeout(url, timeoutMs = 12000, headers = {}) {
   const ctrl = new AbortController();
@@ -38,54 +26,10 @@ async function fetchBufferWithTimeout(url, timeoutMs = 12000, headers = {}) {
 }
 
 /**
- * 将图片 Buffer 送入「待审发现池（discovery_inbox）」：
- * 1) sharp 转双档 WebP  2) dHash 去重  3) Gemini 预生成口令与真人还原要点草稿
+ * 将图片 Buffer 送入统一五关处理流水线（去重 → 本地快筛 → Gemini质检打标 → 压制 → 自动配对）
  */
 export async function ingestBufferToInbox(imageBuffer, meta = {}) {
-  const processed = await processImage(imageBuffer, { sub: 'inbox', prefix: 'ibx' });
-  const dup = findDuplicateHash(processed.phash);
-  if (dup) {
-    removeMedia(processed.thumb_path);
-    removeMedia(processed.large_path);
-    return { skipped: true, duplicate: dup };
-  }
-
-  let largeBuf = imageBuffer;
-  try {
-    largeBuf = fs.readFileSync(mediaAbsPath(processed.large_path));
-  } catch {
-    // keep input buffer
-  }
-  const draft = await generatePoseDraft({ imageBuffer: largeBuf, mimeType: 'image/webp', meta });
-
-  const db = getDb();
-  const ins = db
-    .prepare(
-      `INSERT INTO discovery_inbox (
-        source_channel, raw_image_url, thumb_path, large_path, width, height,
-        dimension_type, source_platform, work_title, character_name, source_url, author,
-        metrics_json, ai_draft_json, phash, review_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '待审')`
-    )
-    .run(
-      meta.source_channel || '爆款',
-      meta.raw_image_url || '',
-      processed.thumb_path,
-      processed.large_path,
-      processed.width,
-      processed.height,
-      draft.dimension_type || meta.dimension_type || '三次元',
-      meta.source_platform || '联网发现',
-      meta.work_title || '',
-      meta.character_name || '',
-      meta.source_url || meta.raw_image_url || '',
-      meta.author || '',
-      JSON.stringify(meta.metrics || { likes: 0, collects: 0 }),
-      JSON.stringify(draft),
-      processed.phash
-    );
-
-  return { skipped: false, id: Number(ins.lastInsertRowid), draft };
+  return runPipelineForBuffer(imageBuffer, meta);
 }
 
 /**
@@ -147,17 +91,108 @@ export async function parseShareLinkToInbox({ shareText, source_channel = '爆�
 }
 
 /**
- * 云端全自动联网同步（v2.1 四大内容源）：
- * - 番剧主角：Bangumi 公开 API（免 Key）查番剧与主角 + Safebooru 公开动漫立绘/动作图库；
- * - 电影大片：若配了 TMDB_API_KEY 调 TMDB 剧照接口，未配时拉取内置经典电影构图示范；
- * - 国际获奖：拉取精选人像获奖构图示范入待审池。
+ * 关键词原生图库检索（Pexels / Unsplash / Wikimedia Commons 公开接口）
+ * 专用于按缺图队列的「道具 + 姿态 + 风格」英文关键词直接检索真图。
  */
-export async function syncOnlineInspiration({ channel = '番剧', keyword = '葬送的芙莉莲', limit = 3 } = {}) {
-  const maxItems = Math.min(6, Math.max(1, Number(limit || 3)));
+async function syncGalleryByKeyword(keyword, maxItems = 6) {
+  const added = [];
+  const q = String(keyword || 'portrait pose').trim();
+
+  // 1) 优先使用 Pexels API（如已配 PEXELS_API_KEY）
+  if (process.env.PEXELS_API_KEY) {
+    try {
+      const resp = await fetch(
+        `https://api.pexels.com/v1/search?query=${encodeURIComponent(q)}&per_page=${Math.min(15, maxItems * 2)}&orientation=portrait`,
+        { headers: { Authorization: process.env.PEXELS_API_KEY }, signal: AbortSignal.timeout(10000) }
+      );
+      if (resp.ok) {
+        const data = await resp.json();
+        for (const p of data?.photos || []) {
+          if (added.length >= maxItems) break;
+          const imgUrl = p?.src?.large2x || p?.src?.large;
+          if (!imgUrl) continue;
+          try {
+            const { buf } = await fetchBufferWithTimeout(imgUrl, 12000);
+            const res = await ingestBufferToInbox(buf, {
+              source_pipe: 'A',
+              source_channel: '爆款',
+              dimension_type: '三次元',
+              source_platform: 'Pexels 图库',
+              raw_image_url: imgUrl,
+              source_url: p.url || imgUrl,
+              author: p.photographer || '',
+              title: p.alt || `${q} 人像参考`,
+              metrics: { likes: 0, collects: 0 }
+            });
+            if (!res.skipped) added.push(res);
+          } catch {
+            // continue
+          }
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // 2) 免 Key 兜底：Wikimedia Commons 公开人像检索
+  if (added.length < maxItems) {
+    try {
+      const apiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(q)}&gsrlimit=${Math.min(12, maxItems * 2)}&prop=imageinfo&iiprop=url|extmetadata&iiurlwidth=1280&format=json`;
+      const resp = await fetch(apiUrl, {
+        headers: { 'User-Agent': 'PoseStudioPersonal/2.2 (https://localhost)' },
+        signal: AbortSignal.timeout(10000)
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const pages = Object.values(data?.query?.pages || {});
+        for (const page of pages) {
+          if (added.length >= maxItems) break;
+          const info = page?.imageinfo?.[0];
+          const imgUrl = info?.thumburl || info?.url;
+          if (!imgUrl || !/\.(jpe?g|png|webp)(\?|$)/i.test(imgUrl)) continue;
+          try {
+            const { buf } = await fetchBufferWithTimeout(imgUrl, 12000);
+            const res = await ingestBufferToInbox(buf, {
+              source_pipe: 'A',
+              source_channel: '获奖',
+              dimension_type: '三次元',
+              source_platform: 'Wikimedia Commons',
+              raw_image_url: imgUrl,
+              source_url: info?.descriptionurl || imgUrl,
+              title: String(page.title || q).replace(/^File:/i, '').slice(0, 36),
+              metrics: { likes: 0, collects: 0 }
+            });
+            if (!res.skipped) added.push(res);
+          } catch {
+            // continue
+          }
+        }
+      }
+    } catch {
+      // ignore network timeout
+    }
+  }
+
+  return added;
+}
+
+/**
+ * 云端全自动联网同步（v2.2：按源类型拆分策略，全部进入五关处理流水线）：
+ * - 图库源：按缺图队列英文关键词直接检索（Pexels / Wikimedia Commons）；
+ * - 番剧源：Bangumi 公开 API 按作品映射检索角色图；
+ * - 电影源：TMDB 剧照接口按作品映射检索剧照；
+ * - 获奖源：SWPA / Monochrome / IPA 公开人像画廊。
+ */
+export async function syncOnlineInspiration({ channel = '番剧', keyword = '葬送的芙莉莲', limit = 3, allowOfflinePreset = true } = {}) {
+  const maxItems = Math.min(30, Math.max(1, Number(limit || 3)));
   const added = [];
 
-  if (channel === '番剧') {
-    // 1. 先尝试调 Bangumi 公开 API 获取作品与主角信息 + Safebooru 获取姿态图
+  if (channel === '图库') {
+    const galleryItems = await syncGalleryByKeyword(keyword, maxItems);
+    added.push(...galleryItems);
+  } else if (channel === '番剧') {
+    // 1. 先尝试调 Bangumi 公开 API 获取作品与主角信息
     try {
       const bgmSearch = await fetch(
         `https://api.bgm.tv/search/subject/${encodeURIComponent(keyword)}?type=2&responseGroup=small&max_results=1`,
@@ -178,6 +213,7 @@ export async function syncOnlineInspiration({ channel = '番剧', keyword = '葬
               if (!imgUrl) continue;
               const { buf } = await fetchBufferWithTimeout(imgUrl, 10000);
               const res = await ingestBufferToInbox(buf, {
+                source_pipe: 'A',
                 source_channel: '番剧',
                 dimension_type: '二次元',
                 source_platform: 'Bangumi 番组计划',
@@ -194,10 +230,10 @@ export async function syncOnlineInspiration({ channel = '番剧', keyword = '葬
         }
       }
     } catch {
-      // 网络受限时走下方高质量结构化离线灵感包兜底，确保演示与内网环境永不报错中断
+      // 网络受限时走下方兜底
     }
   } else if (channel === '获奖') {
-    // 真实直连近三年（2024-2026）国际顶级人像摄影奖官方公开画廊：SWPA 索尼世界摄影奖 / Monochrome 黑白人像奖 / IPA 国际摄影奖
+    // 真实直连近三年（2024-2026）国际顶级人像摄影奖官方公开画廊：SWPA / Monochrome / IPA
     const awardSources = [
       {
         match: /swpa|索尼|sony/i,
@@ -231,6 +267,7 @@ export async function syncOnlineInspiration({ channel = '番剧', keyword = '葬
         try {
           const { buf } = await fetchBufferWithTimeout(imgUrl, 12000);
           const res = await ingestBufferToInbox(buf, {
+            source_pipe: 'A',
             source_channel: '获奖',
             dimension_type: '三次元',
             source_platform: picked.name,
@@ -267,6 +304,7 @@ export async function syncOnlineInspiration({ channel = '番剧', keyword = '葬
               const imgUrl = `https://image.tmdb.org/t/p/w1280${b.file_path}`;
               const { buf } = await fetchBufferWithTimeout(imgUrl, 10000);
               const res = await ingestBufferToInbox(buf, {
+                source_pipe: 'A',
                 source_channel: '电影',
                 dimension_type: '三次元',
                 source_platform: 'TMDB 电影剧照',
@@ -286,8 +324,8 @@ export async function syncOnlineInspiration({ channel = '番剧', keyword = '葬
     }
   }
 
-  // 若外网未直连或未配 TMDB Key，生成带精准真人拆解的策展卡片草稿放入待审池供体验快审闭环
-  if (!added.length) {
+  // 手动点击演示且外网受限时，才允许生成离线示范卡片；自动定时同步严禁插入示意占位图
+  if (!added.length && allowOfflinePreset) {
     const curatedPresets = getCuratedOnlinePresets(channel, keyword).slice(0, maxItems);
     for (const preset of curatedPresets) {
       const svg = placeholderSvg({
@@ -297,12 +335,97 @@ export async function syncOnlineInspiration({ channel = '番剧', keyword = '葬
         posture: preset.posture_type,
         directive: preset.model_directive
       });
-      const res = await ingestBufferToInbox(Buffer.from(svg), preset);
+      const res = await ingestBufferToInbox(Buffer.from(svg), {
+        ...preset,
+        source_pipe: 'A',
+        source_url: preset.source_url || 'https://localhost/curated-preset',
+        skipQualityCheck: true
+      });
       if (!res.skipped) added.push(res);
     }
   }
 
   return { channel, keyword, count: added.length, items: added };
+}
+
+/**
+ * 进水管 A 定时/一键全源同步：
+ * 严格依据缺图队列优先级生成各源检索计划，每源上限 <= 30 张，全部进五关流水线。
+ */
+export async function runCloudSyncForMissingQueue({ limitPerSource } = {}) {
+  const cfg = loadPipelineConfig();
+  const cap = Math.min(30, Math.max(1, Number(limitPerSource || cfg.cloudSyncLimitPerSource || 30)));
+  const plan = buildCloudSyncPlan(cap);
+  const bySource = [];
+  let totalImported = 0;
+
+  // 1) 图库关键词源（按缺图队列英文词）
+  let galleryImported = 0;
+  const perKw = Math.max(2, Math.floor(cap / Math.max(1, plan.galleryKeywords.length)));
+  for (const gk of plan.galleryKeywords) {
+    if (galleryImported >= cap) break;
+    const res = await syncOnlineInspiration({
+      channel: '图库',
+      keyword: gk.keywords_en,
+      limit: Math.min(perKw, cap - galleryImported),
+      allowOfflinePreset: false
+    });
+    galleryImported += res.count;
+  }
+  bySource.push({ source: '图库关键词源', imported: galleryImported });
+  totalImported += galleryImported;
+
+  // 2) Bangumi 番剧映射源
+  let animeImported = 0;
+  const perAnime = Math.max(2, Math.floor(cap / Math.max(1, plan.animeQueries.length)));
+  for (const q of plan.animeQueries) {
+    if (animeImported >= cap) break;
+    const res = await syncOnlineInspiration({
+      channel: '番剧',
+      keyword: q,
+      limit: Math.min(perAnime, cap - animeImported),
+      allowOfflinePreset: false
+    });
+    animeImported += res.count;
+  }
+  bySource.push({ source: 'Bangumi番剧源', imported: animeImported });
+  totalImported += animeImported;
+
+  // 3) TMDB 电影剧照映射源（配了 Key 才拉）
+  let movieImported = 0;
+  if (process.env.TMDB_API_KEY) {
+    const perMovie = Math.max(2, Math.floor(cap / Math.max(1, plan.movieQueries.length)));
+    for (const q of plan.movieQueries) {
+      if (movieImported >= cap) break;
+      const res = await syncOnlineInspiration({
+        channel: '电影',
+        keyword: q,
+        limit: Math.min(perMovie, cap - movieImported),
+        allowOfflinePreset: false
+      });
+      movieImported += res.count;
+    }
+  }
+  bySource.push({ source: 'TMDB电影源', imported: movieImported });
+  totalImported += movieImported;
+
+  // 4) 国际获奖人像源
+  const awardRes = await syncOnlineInspiration({
+    channel: '获奖',
+    keyword: 'SWPA 索尼世界摄影奖 2026',
+    limit: Math.min(8, cap),
+    allowOfflinePreset: false
+  });
+  bySource.push({ source: '国际获奖人像源', imported: awardRes.count });
+  totalImported += awardRes.count;
+
+  return {
+    ranAt: new Date().toISOString(),
+    missingCount: plan.missingCount,
+    limitPerSource: cap,
+    totalImported,
+    bySource
+  };
 }
 
 function getCuratedOnlinePresets(channel, keyword) {
@@ -390,6 +513,11 @@ export function acceptInboxItem(inboxId, overrides = {}) {
       return { pose_id: item.accepted_pose_id, alreadyAccepted: true };
     }
 
+    const metaCheck = validateSourceMetadata(item);
+    if (!metaCheck.ok) {
+      throw new Error(metaCheck.reason);
+    }
+
     const draft = { ...parseJson(item.ai_draft_json, {}), ...overrides };
     const metrics = parseJson(item.metrics_json, {});
 
@@ -436,9 +564,9 @@ export function acceptInboxItem(inboxId, overrides = {}) {
 
     db.prepare(
       `INSERT INTO pose_images (
-        pose_id, thumb_path, large_path, width, height, dimension_type,
-        source_platform, source_url, author, likes, collects, collected_at, is_self_use_only, phash
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, date('now','localtime'), 1, ?)`
+        pose_id, thumb_path, large_path, width, height, image_type, image_kind, dimension_type,
+        source_platform, source_url, author, likes, collects, collected_at, is_self_use_only, is_placeholder, phash, phash_flip, sort_order
+      ) VALUES (?, ?, ?, ?, ?, '原参考图', 'real', ?, ?, ?, ?, ?, ?, date('now','localtime'), 1, 0, ?, ?, 0)`
     ).run(
       poseId,
       item.thumb_path,
@@ -451,7 +579,8 @@ export function acceptInboxItem(inboxId, overrides = {}) {
       item.author || '',
       Number(metrics.likes || 0),
       Number(metrics.collects || 0),
-      item.phash || ''
+      item.phash || '',
+      item.phash_flip || ''
     );
 
     const sceneIdMap = new Map(db.prepare('SELECT name, id FROM scene_elements').all().map((s) => [s.name, s.id]));
@@ -461,19 +590,12 @@ export function acceptInboxItem(inboxId, overrides = {}) {
     }
 
     db.prepare(`UPDATE discovery_inbox SET review_status = '已采纳', accepted_pose_id = ? WHERE id = ?`).run(poseId, inboxId);
+    syncMissingQueueTasks();
     return { pose_id: poseId };
   });
 }
 
-/** 忽略淘汰待审条目：立即删除临时图片释放 2核2G 服务器磁盘 */
-export function ignoreInboxItem(inboxId) {
-  const db = getDb();
-  const item = db.prepare('SELECT * FROM discovery_inbox WHERE id = ?').get(inboxId);
-  if (!item) return { ok: false };
-  if (item.review_status !== '已采纳') {
-    removeMedia(item.thumb_path);
-    removeMedia(item.large_path);
-  }
-  db.prepare(`UPDATE discovery_inbox SET review_status = '已忽略', thumb_path = '', large_path = '' WHERE id = ?`).run(inboxId);
-  return { ok: true };
+/** 忽略淘汰待审条目：立即删除临时图片并写入拒绝哈希黑名单，防止复抓 */
+export function ignoreInboxItem(inboxId, reason = '快审淘汰') {
+  return rejectInboxItem(inboxId, reason);
 }

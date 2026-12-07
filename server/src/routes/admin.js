@@ -1,11 +1,22 @@
 import express from 'express';
 import multer from 'multer';
-import { config, loadWeights, saveWeights, saveGeminiEnv } from '../config.js';
+import { config, loadWeights, saveWeights, saveGeminiEnv, loadPipelineConfig, savePipelineConfig } from '../config.js';
 import { getDb, tx } from '../db.js';
 import { listPoses, getPoseDetail } from '../services/poseRepo.js';
 import { processImage, removeMedia } from '../services/imageService.js';
 import { exportWorkbookBuffer, importWorkbookBuffer, exportFullJson } from '../services/excelService.js';
-import { ingestBufferToInbox } from '../services/discoveryService.js';
+import { ingestBufferToInbox, runCloudSyncForMissingQueue } from '../services/discoveryService.js';
+import { getSchedulerStatus } from '../services/schedulerService.js';
+import {
+  listMissingQueue,
+  getExportKeywords,
+  formatKeywordsCsv,
+  markKeywordsCrawled
+} from '../services/missingQueueService.js';
+import {
+  enqueueBuffersForPipeline,
+  getPipelineFunnelStats
+} from '../services/pipelineService.js';
 
 export const adminRouter = express.Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
@@ -98,10 +109,12 @@ adminRouter.put('/poses/:id', (req, res) => {
     if (pr) propId = pr.id;
   }
 
-  const imgCount = db.prepare('SELECT COUNT(*) AS n FROM pose_images WHERE pose_id = ?').get(id).n;
+  const realImgCount = db
+    .prepare(`SELECT COUNT(*) AS n FROM pose_images WHERE pose_id = ? AND image_kind = 'real' AND is_placeholder = 0`)
+    .get(id).n;
   let nextStatus = b.status ?? cur.status;
-  if (nextStatus === '可用' && imgCount === 0) {
-    return res.status(400).json({ error: '该动作尚未上传真实参考图，按规范只能保持「草稿」状态' });
+  if (nextStatus === '可用' && realImgCount === 0) {
+    return res.status(400).json({ error: '该动作尚未上传真实参考图（仅有插画或无图），按规范只能保持「草稿」状态' });
   }
 
   tx((d) => {
@@ -175,7 +188,7 @@ adminRouter.delete('/poses/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-/** 为指定动作上传/追加参考图（或自有「实拍复刻图」），支持一键替换占位示意图并自动转为「可用」 */
+/** 为指定动作上传/追加参考图（支持 image_kind=real|illustration），传真图时插画降级备份并自动转为「可用」 */
 adminRouter.post('/poses/:id/images', upload.single('image'), async (req, res) => {
   const poseId = req.params.id;
   if (!req.file?.buffer) return res.status(400).json({ error: '请选择要上传的图片文件' });
@@ -184,24 +197,34 @@ adminRouter.post('/poses/:id/images', upload.single('image'), async (req, res) =
   if (!pose) return res.status(404).json({ error: '动作不存在' });
 
   const processed = await processImage(req.file.buffer, { sub: 'poses', prefix: poseId.toLowerCase() });
-  const replacePlaceholders = req.body?.replace_placeholder !== 'false';
-  if (replacePlaceholders) {
-    const oldPh = db.prepare('SELECT id, thumb_path, large_path FROM pose_images WHERE pose_id = ? AND is_placeholder = 1').all(poseId);
-    for (const old of oldPh) {
-      removeMedia(old.thumb_path);
-      removeMedia(old.large_path);
-      db.prepare('DELETE FROM pose_images WHERE id = ?').run(old.id);
+  const imageKind = req.body?.image_kind === 'illustration' ? 'illustration' : 'real';
+  const isPlaceholder = imageKind === 'illustration' ? 1 : 0;
+
+  if (imageKind === 'real') {
+    const replacePlaceholders = req.body?.replace_placeholder === 'true';
+    if (replacePlaceholders) {
+      const oldPh = db
+        .prepare(`SELECT id, thumb_path, large_path FROM pose_images WHERE pose_id = ? AND (is_placeholder = 1 OR image_kind = 'illustration')`)
+        .all(poseId);
+      for (const old of oldPh) {
+        removeMedia(old.thumb_path);
+        removeMedia(old.large_path);
+        db.prepare('DELETE FROM pose_images WHERE id = ?').run(old.id);
+      }
+    } else {
+      // 默认把旧插画降为占位备份（不再作为首图展示）
+      db.prepare(`UPDATE pose_images SET sort_order = 999 WHERE pose_id = ? AND (is_placeholder = 1 OR image_kind = 'illustration')`).run(poseId);
     }
   }
 
-  const imageType = req.body?.image_type || '原参考图';
+  const imageType = req.body?.image_type || (imageKind === 'illustration' ? '示意插画' : '原参考图');
   const isSelfUse = imageType === '自有复刻实拍图' ? 0 : req.body?.is_self_use_only === 'false' ? 0 : 1;
 
   db.prepare(
     `INSERT INTO pose_images (
-      pose_id, thumb_path, large_path, width, height, image_type, dimension_type,
-      source_platform, source_url, author, likes, collects, collected_at, is_self_use_only, is_placeholder, phash
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, date('now','localtime'), ?, 0, ?)`
+      pose_id, thumb_path, large_path, width, height, image_type, image_kind, dimension_type,
+      source_platform, source_url, author, likes, collects, collected_at, is_self_use_only, is_placeholder, phash, phash_flip, sort_order
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, date('now','localtime'), ?, ?, ?, ?, ?)`
   ).run(
     poseId,
     processed.thumb_path,
@@ -209,6 +232,7 @@ adminRouter.post('/poses/:id/images', upload.single('image'), async (req, res) =
     processed.width,
     processed.height,
     imageType,
+    imageKind,
     req.body?.dimension_type === '二次元' ? '二次元' : '三次元',
     req.body?.source_platform || '本地上传',
     req.body?.source_url || '',
@@ -216,11 +240,15 @@ adminRouter.post('/poses/:id/images', upload.single('image'), async (req, res) =
     Number(req.body?.likes || 0),
     Number(req.body?.collects || 0),
     isSelfUse,
-    processed.phash
+    isPlaceholder,
+    processed.phash,
+    processed.phash_flip || '',
+    imageKind === 'real' ? 0 : 999
   );
 
-  if (pose.status === '草稿') {
+  if (imageKind === 'real' && pose.status === '草稿') {
     db.prepare(`UPDATE poses SET status = '可用', updated_at = datetime('now','localtime') WHERE id = ?`).run(poseId);
+    db.prepare(`UPDATE missing_queue_tasks SET status = '已补图', updated_at = datetime('now','localtime') WHERE pose_id = ?`).run(poseId);
   }
 
   res.json(getPoseDetail(poseId));
@@ -347,14 +375,104 @@ adminRouter.post('/import/excel', upload.single('file'), async (req, res) => {
   res.json({ ok: true, stats });
 });
 
-// —— 通道 B：本地电脑 MediaCrawler 批量推送到云端待审池接口 ——
-adminRouter.post('/sync-inbox', upload.array('images', 20), async (req, res) => {
+// —— 缺图任务队列 & 关键词直拉 / 导出 & 管线漏斗统计 ——
+adminRouter.get('/missing-queue', (req, res) => {
+  const includeCompleted = req.query.include_completed === '1';
+  const items = listMissingQueue({ includeCompleted });
+  res.json({
+    total: items.length,
+    pending: items.filter((x) => x.task_status === '待采').length,
+    withCandidates: items.filter((x) => x.task_status === '已有候选').length,
+    items
+  });
+});
+
+adminRouter.get('/missing-queue/keywords', (req, res) => {
+  const limit = Number(req.query.limit || 20);
+  const respectCooldown = req.query.respect_cooldown !== '0';
+  const format = String(req.query.format || 'json').toLowerCase();
+  const items = getExportKeywords({ limit, respectCooldown });
+
+  if (format === 'csv') {
+    const csv = formatKeywordsCsv(items);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="missing-keywords.csv"');
+    return res.send(csv);
+  }
+  if (req.query.download === '1') {
+    res.setHeader('Content-Disposition', 'attachment; filename="missing-keywords.json"');
+  }
+  res.json({ generated_at: new Date().toISOString(), count: items.length, items });
+});
+
+adminRouter.post('/missing-queue/crawled', (req, res) => {
+  const out = markKeywordsCrawled(req.body?.pose_ids || []);
+  res.json({ ok: true, ...out });
+});
+
+adminRouter.get('/pipeline/stats', (req, res) => {
+  res.json(getPipelineFunnelStats(Number(req.query.days || 7)));
+});
+
+adminRouter.get('/pipeline/config', (_req, res) => {
+  res.json(loadPipelineConfig());
+});
+
+adminRouter.put('/pipeline/config', (req, res) => {
+  const next = { ...loadPipelineConfig(), ...(req.body || {}) };
+  savePipelineConfig(next);
+  res.json(next);
+});
+
+adminRouter.get('/pipeline/scheduler', (_req, res) => {
+  res.json(getSchedulerStatus());
+});
+
+adminRouter.post('/pipeline/run-cloud-sync', async (req, res) => {
+  try {
+    const out = await runCloudSyncForMissingQueue({
+      limitPerSource: req.body?.limitPerSource
+    });
+    res.json({ ok: true, ...out });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// —— 通道 B：本地电脑 MediaCrawler 批量推送到五关流水线（支持 ?async=1 异步队列秒返 202） ——
+adminRouter.post('/sync-inbox', upload.array('images', 30), async (req, res) => {
   const metaList = JSON.parse(req.body?.metadata || '[]');
   const files = req.files || [];
+  const asyncMode = req.query.async === '1' || req.body?.async === '1' || req.body?.async === 'true';
+
+  if (asyncMode) {
+    const queued = enqueueBuffersForPipeline(
+      files.map((f, i) => ({
+        buffer: f.buffer,
+        meta: {
+          source_pipe: 'B',
+          source_channel: '爆款',
+          source_platform: 'MediaCrawler本地采集',
+          ...(metaList[i] || {})
+        }
+      }))
+    );
+    return res.status(202).json({ ok: true, async: true, total: files.length, ...queued });
+  }
+
   const results = [];
   for (let i = 0; i < files.length; i++) {
-    const out = await ingestBufferToInbox(files[i].buffer, metaList[i] || { source_channel: '爆款', source_platform: '本地爬虫推送' });
+    const out = await ingestBufferToInbox(files[i].buffer, {
+      source_pipe: 'B',
+      source_channel: '爆款',
+      source_platform: 'MediaCrawler本地采集',
+      ...(metaList[i] || {})
+    });
     results.push(out);
   }
-  res.json({ ok: true, total: files.length, imported: results.filter((r) => !r.skipped).length, results });
+  const imported = results.filter((r) => !r.skipped).length;
+  const dedupSkipped = results.filter((r) => r.skipped && r.stage === 'dedup').length;
+  const qualitySkipped = results.filter((r) => r.skipped && (r.stage === 'quality_local' || r.stage === 'quality_ai')).length;
+  const matchedHigh = results.filter((r) => !r.skipped && r.match?.match_tier === 'high').length;
+  res.json({ ok: true, total: files.length, imported, dedupSkipped, qualitySkipped, matchedHigh, results });
 });

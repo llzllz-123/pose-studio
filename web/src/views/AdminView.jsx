@@ -3,9 +3,12 @@ import { Plus, Upload, Download, AlertTriangle, Check, Trash2, KeyRound, ImagePl
 import { api, compressImageFile, getAdminPassword, setAdminPassword } from '../api.js';
 
 export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) {
-  const [section, setSection] = useState('poses'); // poses | fits | dicts | backup
+  const [section, setSection] = useState('poses'); // poses | missing | fits | dicts | backup
   const [pwdInput, setPwdInput] = useState(getAdminPassword());
   const [poses, setPoses] = useState([]);
+  const [missingQueue, setMissingQueue] = useState([]);
+  const [pipelineStats, setPipelineStats] = useState(null);
+  const [runningCloudSync, setRunningCloudSync] = useState(false);
   const [statusFilter, setStatusFilter] = useState('');
   const [fitScores, setFitScores] = useState([]);
   const [suggestions, setSuggestions] = useState([]);
@@ -34,14 +37,18 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
 
   async function refreshAdmin() {
     try {
-      const [poseRes, fitsRes, sugRes] = await Promise.all([
+      const [poseRes, fitsRes, sugRes, mqRes, statsRes] = await Promise.all([
         api(`/api/admin/poses?size=100${statusFilter ? `&status=${encodeURIComponent(statusFilter)}` : ''}`),
         api('/api/admin/fit-scores'),
-        api('/api/feedback/suggestions')
+        api('/api/feedback/suggestions'),
+        api('/api/admin/missing-queue').catch(() => ({ items: [] })),
+        api('/api/admin/pipeline/stats?days=7').catch(() => null)
       ]);
       setPoses(poseRes.items || []);
       setFitScores(fitsRes || []);
       setSuggestions(sugRes || []);
+      setMissingQueue(mqRes?.items || []);
+      setPipelineStats(statsRes);
     } catch (e) {
       setNotice(e.message);
     }
@@ -267,6 +274,7 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
       <div className="flex gap-2 overflow-x-auto no-scrollbar">
         {[
           ['poses', '📸 动作主表维护'],
+          ['missing', `🎯 缺图清单 & 管线 (${missingQueue.length})`],
           ['fits', '🧠 道具×场景契合表'],
           ['dicts', '📚 道具 & 场景字典'],
           ['backup', '📦 Excel 四表导入 / 脱敏导出']
@@ -461,6 +469,173 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
                       </td>
                     </tr>
                   ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 1.5 缺图清单 & 关键词导出 & 管线 7 天漏斗统计 */}
+      {section === 'missing' && (
+        <div className="space-y-4">
+          {/* 管线漏斗概览 */}
+          {pipelineStats && (
+            <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-sm font-bold text-[#221F1D]">📊 近 {pipelineStats.days} 天自动补图管线漏斗</div>
+                <div className="text-[11px] text-[#7A716A]">
+                  拒绝哈希黑名单：<b>{pipelineStats.rejectedHashCount}</b> 条 · 后台队列待处理：<b>{pipelineStats.workerQueue?.pending || 0}</b>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-center text-xs">
+                {[
+                  ['进水总量', pipelineStats.ingested, 'bg-[#FAF7F2] text-[#221F1D]'],
+                  ['去重拦截', pipelineStats.dedupRejected, 'bg-[#F3F4F6] text-[#4B5563]'],
+                  ['本地质检淘汰', pipelineStats.localQualityRejected, 'bg-[#FFF8E1] text-[#9A5B13]'],
+                  ['视觉质检淘汰', pipelineStats.aiQualityRejected, 'bg-[#FFF1F0] text-[#B93830]'],
+                  ['入台待审', pipelineStats.matchedPassed, 'bg-[#EEF2FF] text-[#3730A3]'],
+                  ['快审换上真图', pipelineStats.approvedSwap, 'bg-[#E8F5E9] text-[#2E7D32]']
+                ].map(([label, val, cls]) => (
+                  <div key={label} className={`rounded-xl p-2.5 ${cls}`}>
+                    <div className="text-lg font-bold font-mono">{val}</div>
+                    <div className="text-[11px] opacity-80">{label}</div>
+                  </div>
+                ))}
+              </div>
+              {pipelineStats.topRejectReasons?.length > 0 && (
+                <div className="text-[11px] text-[#6E655E] flex flex-wrap gap-1.5">
+                  <span className="font-semibold">常见淘汰原因：</span>
+                  {pipelineStats.topRejectReasons.slice(0, 5).map((r, i) => (
+                    <span key={i} className="px-2 py-0.5 rounded-full bg-[#FAF7F2] border border-[#EAE2D7]">
+                      [{r.stage}] {r.reason} ×{r.n}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 缺图清单 + 一键导出关键词 + 触发云端按缺图同步 */}
+          <div className="rounded-[20px] bg-white border border-[#EFEAE2] overflow-hidden">
+            <div className="p-4 border-b border-[#F3EEE6] flex flex-wrap items-center justify-between gap-2.5 text-xs">
+              <div>
+                <div className="font-bold text-sm text-[#221F1D]">🎯 缺图任务队列（共 {missingQueue.length} 个动作待补真图）</div>
+                <div className="text-[11px] text-[#7A716A]">
+                  优先级排序：个人评分高 → 所在道具组真图少 → 入库时间早（本地脚本 <code className="px-1 rounded bg-[#FAF7F2]">collect_for_missing.bat</code> 可直接拉取）
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <a
+                  href="/api/admin/missing-queue/keywords?format=json&download=1&respect_cooldown=0"
+                  className="min-h-[38px] px-3.5 rounded-full bg-[#221F1D] text-white font-semibold inline-flex items-center gap-1"
+                >
+                  <Download className="w-3.5 h-3.5" /> 导出关键词 JSON
+                </a>
+                <a
+                  href="/api/admin/missing-queue/keywords?format=csv&respect_cooldown=0"
+                  className="min-h-[38px] px-3.5 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] font-semibold inline-flex items-center gap-1"
+                >
+                  <Download className="w-3.5 h-3.5" /> 导出 CSV
+                </a>
+                <button
+                  type="button"
+                  disabled={runningCloudSync}
+                  onClick={async () => {
+                    setRunningCloudSync(true);
+                    try {
+                      const res = await api('/api/admin/pipeline/run-cloud-sync', { method: 'POST', body: { limitPerSource: 6 } });
+                      flash(`云端按缺图队列同步完成：新增候选 ${res.totalImported ?? 0} 张！`);
+                      await refreshAdmin();
+                      onDataMutated?.();
+                    } catch (e) {
+                      flash(e.message);
+                    } finally {
+                      setRunningCloudSync(false);
+                    }
+                  }}
+                  className="min-h-[38px] px-3.5 rounded-full bg-[#E8554D] text-white font-semibold disabled:opacity-60"
+                >
+                  {runningCloudSync ? '云端同步中…' : '☁ 立即按缺图跑一次云端同步'}
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#FAF7F2] text-[#6E655E]">
+                  <tr>
+                    <th className="p-3">#</th>
+                    <th className="p-3">草稿动作</th>
+                    <th className="p-3">道具 / 评分</th>
+                    <th className="p-3">自动拼装关键词（中 / 英）</th>
+                    <th className="p-3">状态 / 候选数</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F5F1EB]">
+                  {missingQueue.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="p-8 text-center text-[#7A716A]">
+                        🎉 太棒了！当前所有动作都已具备真实参考图，缺图队列为空。
+                      </td>
+                    </tr>
+                  ) : (
+                    missingQueue.map((m) => (
+                      <tr key={m.pose_id} className="hover:bg-[#FAF7F2]/60">
+                        <td className="p-3 font-mono text-[#7A716A]">{m.priority_rank}</td>
+                        <td className="p-3">
+                          <div className="flex items-center gap-2">
+                            {m.cover?.thumb ? (
+                              <img src={m.cover.thumb} alt={m.name} className="w-8 h-10 rounded object-cover" />
+                            ) : (
+                              <span className="w-8 h-10 rounded bg-[#FFF3CD] text-[#856404] text-[10px] flex items-center justify-center">
+                                无图
+                              </span>
+                            )}
+                            <div>
+                              <button
+                                type="button"
+                                onClick={() => onOpenPose(m.pose_id)}
+                                className="font-semibold text-[#221F1D] hover:text-[#E8554D] text-left"
+                              >
+                                {m.pose_id} · {m.name}
+                              </button>
+                              <div className="text-[11px] text-[#8A817A]">
+                                {m.posture_type} · {m.shot_type} · {m.pose_status}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="p-3">
+                          <div className="font-semibold">{m.prop_name}（现有真图 {m.prop_real_count}）</div>
+                          <div className="text-[11px] text-[#8A817A]">评分 ★{m.personal_rating}</div>
+                        </td>
+                        <td className="p-3 space-y-1 max-w-md">
+                          <div className="text-[#221F1D] font-medium">
+                            🇨🇳 {m.keywords_zh}
+                            {m.relaxed_keywords && (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[#FFF8E1] text-[#9A5B13] text-[10px]">已自动放宽</span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-[#7A716A] font-mono">🌐 {m.keywords_en}</div>
+                        </td>
+                        <td className="p-3">
+                          <span
+                            className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                              m.task_status === '已有候选'
+                                ? 'bg-[#E8F5E9] text-[#2E7D32]'
+                                : 'bg-[#FFF8E1] text-[#B26A00]'
+                            }`}
+                          >
+                            {m.task_status}（{m.candidate_count}）
+                          </span>
+                          {m.in_cooldown && (
+                            <div className="text-[10px] text-[#8A817A] mt-1">冷却中至 {String(m.cooldown_until).slice(0, 10)}</div>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>

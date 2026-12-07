@@ -11,16 +11,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+const argv = process.argv.slice(2);
+const flags = new Set(argv.filter((a) => a.startsWith('--')));
 const args = Object.fromEntries(
-  process.argv
-    .slice(2)
-    .reduce((acc, cur, idx, arr) => (cur.startsWith('--') ? [...acc, [cur.slice(2), arr[idx + 1] || '']] : acc), [])
+  argv.reduce((acc, cur, idx, arr) => (cur.startsWith('--') && arr[idx + 1] && !arr[idx + 1].startsWith('--') ? [...acc, [cur.slice(2), arr[idx + 1]]] : acc), [])
 );
 
 const dir = path.resolve(args.dir || '.');
 const server = (args.server || 'http://127.0.0.1:3000').replace(/\/+$/, '');
 const password = args.password || '';
 const channel = args.channel || '爆款';
+const asyncMode = flags.has('--async');
 
 if (!fs.existsSync(dir)) {
   console.error(`目录不存在: ${dir}`);
@@ -35,19 +36,36 @@ if (fs.existsSync(metaPath)) {
   }
 }
 
-const files = fs.readdirSync(dir).filter((f) => /\.(jpe?g|png|webp)$/i.test(f));
-console.log(`准备从 ${dir} 推送 ${files.length} 张参考图至 ${server}/api/admin/sync-inbox ...`);
+function collectImageFiles(rootDir) {
+  const out = [];
+  const walk = (d) => {
+    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (/\.(jpe?g|png|webp)$/i.test(ent.name)) {
+        out.push({ full, name: ent.name });
+      }
+    }
+  };
+  walk(rootDir);
+  return out;
+}
+
+const files = collectImageFiles(dir);
+console.log(`准备从 ${dir} 推送 ${files.length} 张参考图至 ${server}/api/admin/sync-inbox${asyncMode ? '?async=1' : ''} ...`);
 
 const batchSize = 10;
 for (let i = 0; i < files.length; i += batchSize) {
   const slice = files.slice(i, i + batchSize);
   const fd = new FormData();
   const metas = [];
-  for (const name of slice) {
-    const buf = fs.readFileSync(path.join(dir, name));
+  for (const fileObj of slice) {
+    const name = fileObj.name;
+    const buf = fs.readFileSync(fileObj.full);
     fd.append('images', new Blob([buf]), name);
     const m = metaByFile.get(name) || {};
     metas.push({
+      source_pipe: 'B',
       source_channel: m.source_channel || channel,
       source_platform: m.source_platform || 'MediaCrawler本地采集',
       title: m.title || path.parse(name).name,
@@ -55,12 +73,13 @@ for (let i = 0; i < files.length; i += batchSize) {
       character_name: m.character_name || '',
       source_url: m.source_url || '',
       author: m.author || '',
+      main_prop: m.main_prop || '',
       metrics: { likes: m.likes || 0, collects: m.collects || 0 }
     });
   }
   fd.append('metadata', JSON.stringify(metas));
 
-  const resp = await fetch(`${server}/api/admin/sync-inbox`, {
+  const resp = await fetch(`${server}/api/admin/sync-inbox${asyncMode ? '?async=1' : ''}`, {
     method: 'POST',
     headers: password ? { 'x-admin-password': password } : {},
     body: fd
@@ -70,5 +89,11 @@ for (let i = 0; i < files.length; i += batchSize) {
     console.error('推送失败:', json);
     process.exit(1);
   }
-  console.log(`批次 ${Math.floor(i / batchSize) + 1} 完成：入待审池 ${json.imported}/${json.total} 张（其余为重复图自动拦截）`);
+  if (json.async) {
+    console.log(`批次 ${Math.floor(i / batchSize) + 1} 已入异步队列（202 Accepted）：排队 ${json.queued} 张，后台正在过五关流水线`);
+  } else {
+    console.log(
+      `批次 ${Math.floor(i / batchSize) + 1} 完成：入快审台 ${json.imported}/${json.total} 张（高分配对 ${json.matchedHigh ?? 0} · 去重拦截 ${json.dedupSkipped ?? 0} · 质检淘汰 ${json.qualitySkipped ?? 0}）`
+    );
+  }
 }

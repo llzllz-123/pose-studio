@@ -19,13 +19,7 @@ function ensureDir(sub) {
 }
 
 /** 感知哈希（dHash 64 位），用于联网采集与导入去重 */
-export async function dHash(input) {
-  const { data } = await sharp(input)
-    .rotate()
-    .grayscale()
-    .resize(9, 8, { fit: 'fill' })
-    .raw()
-    .toBuffer({ resolveWithObject: true });
+function bitsFrom9x8(data) {
   let bits = '';
   for (let y = 0; y < 8; y++) {
     for (let x = 0; x < 8; x++) {
@@ -33,6 +27,122 @@ export async function dHash(input) {
     }
   }
   return BigInt('0b' + bits).toString(16).padStart(16, '0');
+}
+
+export async function dHash(input) {
+  const { data } = await sharp(input, { failOn: 'none' })
+    .rotate()
+    .grayscale()
+    .resize(9, 8, { fit: 'fill' })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  return bitsFrom9x8(data);
+}
+
+/** 同时计算原图与水平翻转图的 dHash（防镜像搬运图重复入库） */
+export async function dHashPair(input) {
+  const base = sharp(input, { failOn: 'none' }).rotate().grayscale();
+  const [normal, flipped] = await Promise.all([
+    base.clone().resize(9, 8, { fit: 'fill' }).raw().toBuffer({ resolveWithObject: true }),
+    base.clone().flop().resize(9, 8, { fit: 'fill' }).raw().toBuffer({ resolveWithObject: true })
+  ]);
+  return {
+    phash: bitsFrom9x8(normal.data),
+    phash_flip: bitsFrom9x8(flipped.data)
+  };
+}
+
+/**
+ * 本地零成本质量初筛：分辨率下限 + 极端宽高比 + 拉普拉斯方差模糊检测。
+ * 返回 { ok, reason, width, height, aspectRatio, sharpness }
+ */
+export async function inspectImageQuality(input, cfg = {}) {
+  const minWidth = Number(cfg.minWidth ?? 360);
+  const minHeight = Number(cfg.minHeight ?? 360);
+  const maxAspectRatio = Number(cfg.maxAspectRatio ?? 3.5);
+  const minSharpness = Number(cfg.minSharpness ?? 18);
+
+  const base = sharp(input, { failOn: 'none' }).rotate();
+  const meta = await base.metadata();
+  const width = Number(meta.width || 0);
+  const height = Number(meta.height || 0);
+  if (!width || !height) {
+    return { ok: false, reason: '无法解析图片尺寸', width, height, aspectRatio: 0, sharpness: 0 };
+  }
+  if (width < minWidth || height < minHeight) {
+    return {
+      ok: false,
+      reason: `分辨率过低（${width}×${height}，下限 ${minWidth}×${minHeight}）`,
+      width,
+      height,
+      aspectRatio: Math.round((Math.max(width / height, height / width)) * 100) / 100,
+      sharpness: 0
+    };
+  }
+  const aspectRatio = Math.round(Math.max(width / height, height / width) * 100) / 100;
+  if (aspectRatio > maxAspectRatio) {
+    return {
+      ok: false,
+      reason: `宽高比异常（${aspectRatio}:1，疑似长截图或拼接图）`,
+      width,
+      height,
+      aspectRatio,
+      sharpness: 0
+    };
+  }
+
+  // 拉普拉斯方差近似评估清晰度（缩放到长边 256 灰度图计算，毫秒级）
+  const { data, info } = await base
+    .clone()
+    .grayscale()
+    .resize({ width: 256, height: 256, fit: 'inside', withoutEnlargement: true })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const w = info.width;
+  const h = info.height;
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      const lap =
+        4 * data[idx] -
+        data[idx - 1] -
+        data[idx + 1] -
+        data[idx - w] -
+        data[idx + w];
+      sum += lap;
+      sumSq += lap * lap;
+      count++;
+    }
+  }
+  const mean = count ? sum / count : 0;
+  const variance = count ? Math.max(0, sumSq / count - mean * mean) : 0;
+  const sharpness = Math.round(variance * 10) / 10;
+
+  if (sharpness < minSharpness) {
+    return {
+      ok: false,
+      reason: `画面明显模糊（清晰度 ${sharpness} < ${minSharpness}）`,
+      width,
+      height,
+      aspectRatio,
+      sharpness
+    };
+  }
+
+  return { ok: true, reason: '', width, height, aspectRatio, sharpness };
+}
+
+/** 供 Gemini 视觉质检/打标使用的轻量内存缩略图（不落盘） */
+export async function makeAiThumbnail(input, maxEdge = 768) {
+  return sharp(input, { failOn: 'none' })
+    .rotate()
+    .resize({ width: maxEdge, height: maxEdge, fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality: 80 })
+    .toBuffer();
 }
 
 export function hamming(a, b) {
@@ -71,12 +181,14 @@ export async function processImage(input, { sub = 'poses', prefix = 'img' } = {}
   fs.writeFileSync(path.join(dir, `${id}_l.webp`), largeBuf.data);
   fs.writeFileSync(path.join(dir, `${id}_t.webp`), thumbBuf.data);
 
+  const hashes = await dHashPair(input);
   return {
     thumb_path: `/media/${sub}/${id}_t.webp`,
     large_path: `/media/${sub}/${id}_l.webp`,
     width: largeBuf.info.width || meta.width,
     height: largeBuf.info.height || meta.height,
-    phash: await dHash(input),
+    phash: hashes.phash,
+    phash_flip: hashes.phash_flip,
     bytes: largeBuf.data.length + thumbBuf.data.length
   };
 }

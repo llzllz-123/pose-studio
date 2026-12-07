@@ -12,7 +12,7 @@
     "dev": "node --watch src/index.js",
     "seed": "node src/seed/seed.js",
     "seed:reset": "node src/seed/seed.js --reset",
-    "test": "node --test"
+    "test": "node --test --test-concurrency=1"
   },
   "dependencies": {
     "dotenv": "^16.4.7",

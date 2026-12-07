@@ -45,10 +45,14 @@ export default function PoseCard({ pose, matchPercent, inShootList, onOpen, onLi
           {badgeText}
         </span>
 
-        {/* 右上角：匹配度徽章 或 二次元参考标识（说明书 13.5 硬性区分） */}
+        {/* 右上角：匹配度徽章 或 示意插画/二次元参考标识 */}
         {matchPercent ? (
           <span className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-[#E8554D] text-white shadow-xs">
             {matchPercent}% 契合
+          </span>
+        ) : (cover.image_kind === 'illustration' || cover.placeholder === 1) ? (
+          <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#FFF8E1]/95 text-[#B26A00] border border-[#F0C36D]/50">
+            示意插画
           </span>
         ) : cover.dimension === '二次元' ? (
           <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full text-[10px] font-medium bg-white/90 text-[#5B4FCF] border border-[#5B4FCF]/20">

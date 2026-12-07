@@ -10,6 +10,7 @@ import { config } from './config.js';
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS props (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -166,14 +167,82 @@ CREATE TABLE IF NOT EXISTS feedback (
   scene_snapshot TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
+
+-- 快审台「不要」淘汰的感知哈希黑名单（避免下次重复抓取与重复消耗 Gemini Token）
+CREATE TABLE IF NOT EXISTS rejected_hashes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  phash TEXT NOT NULL,
+  phash_flip TEXT DEFAULT '',
+  reason TEXT DEFAULT '快审淘汰',
+  source_platform TEXT DEFAULT '',
+  source_url TEXT DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_rejected_hashes_phash ON rejected_hashes(phash);
+
+-- 缺图任务队列状态与冷却跟踪
+CREATE TABLE IF NOT EXISTS missing_queue_tasks (
+  pose_id TEXT PRIMARY KEY REFERENCES poses(id) ON DELETE CASCADE,
+  keywords_zh TEXT NOT NULL DEFAULT '',
+  keywords_en TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT '待采' CHECK (status IN ('待采','已有候选','已补图')),
+  crawl_attempts INTEGER NOT NULL DEFAULT 0,
+  last_crawled_at TEXT DEFAULT NULL,
+  cooldown_until TEXT DEFAULT NULL,
+  relaxed_keywords INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
+-- 流水线各关漏斗与淘汰原因统计
+CREATE TABLE IF NOT EXISTS pipeline_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_pipe TEXT NOT NULL DEFAULT 'C',
+  source_platform TEXT DEFAULT '',
+  stage TEXT NOT NULL,
+  outcome TEXT NOT NULL CHECK (outcome IN ('passed','rejected','error')),
+  reason TEXT DEFAULT '',
+  inbox_id INTEGER DEFAULT NULL,
+  matched_pose_id TEXT DEFAULT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_logs_created ON pipeline_logs(created_at);
 `;
 
 let db;
+
+function ensureColumn(database, table, colName, colDef) {
+  const cols = database.prepare(`PRAGMA table_info(${table})`).all();
+  if (!cols.some((c) => c.name === colName)) {
+    database.exec(`ALTER TABLE ${table} ADD COLUMN ${colName} ${colDef}`);
+  }
+}
+
+function runMigrations(database) {
+  // P0-1：pose_images 区分 real / illustration，并存翻转哈希加速去重
+  ensureColumn(database, 'pose_images', 'image_kind', `TEXT NOT NULL DEFAULT 'real'`);
+  ensureColumn(database, 'pose_images', 'phash_flip', `TEXT DEFAULT ''`);
+  database.exec(`UPDATE pose_images SET image_kind = 'illustration' WHERE is_placeholder = 1 AND image_kind = 'real'`);
+
+  // discovery_inbox 增加五关流水线与自动配对字段
+  ensureColumn(database, 'discovery_inbox', 'phash_flip', `TEXT DEFAULT ''`);
+  ensureColumn(database, 'discovery_inbox', 'pipeline_status', `TEXT NOT NULL DEFAULT 'ready'`);
+  ensureColumn(database, 'discovery_inbox', 'quality_json', `TEXT NOT NULL DEFAULT '{}'`);
+  ensureColumn(database, 'discovery_inbox', 'matched_pose_id', `TEXT DEFAULT NULL`);
+  ensureColumn(database, 'discovery_inbox', 'match_score', `REAL NOT NULL DEFAULT 0`);
+  ensureColumn(database, 'discovery_inbox', 'match_tier', `TEXT NOT NULL DEFAULT 'low'`);
+  ensureColumn(database, 'discovery_inbox', 'match_reason', `TEXT DEFAULT ''`);
+  ensureColumn(database, 'discovery_inbox', 'candidate_matches_json', `TEXT NOT NULL DEFAULT '[]'`);
+  ensureColumn(database, 'discovery_inbox', 'reject_reason', `TEXT DEFAULT ''`);
+  ensureColumn(database, 'discovery_inbox', 'source_pipe', `TEXT NOT NULL DEFAULT 'C'`);
+  database.exec(`CREATE INDEX IF NOT EXISTS idx_inbox_match ON discovery_inbox(review_status, match_tier, match_score DESC)`);
+  database.exec(`CREATE INDEX IF NOT EXISTS idx_inbox_matched_pose ON discovery_inbox(matched_pose_id, review_status)`);
+}
 
 export function getDb() {
   if (!db) {
     db = new DatabaseSync(config.dbFile);
     db.exec(SCHEMA);
+    runMigrations(db);
   }
   return db;
 }

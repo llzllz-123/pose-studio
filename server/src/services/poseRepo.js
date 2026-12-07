@@ -1,14 +1,18 @@
 import { getDb, parseJson } from '../db.js';
 
-/** 动作卡片（瀑布流）所需字段 + 首图 */
+/** 动作卡片（瀑布流）所需字段 + 首图（P0-1：优先展示 image_kind='real' 真图，插画仅做降级/草稿占位） */
+const REAL_IMAGE_COND = `i.image_kind = 'real' AND i.is_placeholder = 0`;
+
 const CARD_SQL = `
 SELECT p.*, pr.name AS prop_name,
   (SELECT json_object('thumb', i.thumb_path, 'large', i.large_path, 'w', i.width, 'h', i.height,
      'dimension', i.dimension_type, 'likes', i.likes, 'collects', i.collects,
      'platform', i.source_platform, 'author', i.author, 'collected_at', i.collected_at,
-     'source_url', i.source_url, 'placeholder', i.is_placeholder)
-   FROM pose_images i WHERE i.pose_id = p.id ORDER BY i.sort_order, i.id LIMIT 1) AS cover_json,
+     'source_url', i.source_url, 'placeholder', i.is_placeholder, 'image_kind', i.image_kind)
+   FROM pose_images i WHERE i.pose_id = p.id
+   ORDER BY CASE WHEN ${REAL_IMAGE_COND} THEN 0 ELSE 1 END, i.sort_order, i.id LIMIT 1) AS cover_json,
   (SELECT COUNT(*) FROM pose_images i WHERE i.pose_id = p.id) AS image_count,
+  EXISTS(SELECT 1 FROM pose_images i WHERE i.pose_id = p.id AND ${REAL_IMAGE_COND}) AS has_real_image,
   EXISTS(SELECT 1 FROM favorites f WHERE f.pose_id = p.id) AS is_fav
 FROM poses p JOIN props pr ON pr.id = p.main_prop_id
 `;
@@ -50,6 +54,7 @@ export function toCard(row, scenes) {
     fit_scenes: scenes?.fit || [],
     cover,
     image_count: row.image_count,
+    has_real_image: !!row.has_real_image,
     is_fav: !!row.is_fav
   };
 }
@@ -58,8 +63,10 @@ export function listPoses(q = {}) {
   const db = getDb();
   const where = [];
   const args = [];
-  if (!q.includeAll) where.push(`p.status = '可用'`);
-  else if (q.status) {
+  if (!q.includeAll) {
+    where.push(`p.status = '可用'`);
+    where.push(`EXISTS(SELECT 1 FROM pose_images i WHERE i.pose_id = p.id AND ${REAL_IMAGE_COND})`);
+  } else if (q.status) {
     where.push('p.status = ?');
     args.push(q.status);
   }
@@ -123,7 +130,12 @@ export function getPoseDetail(id) {
   const row = db.prepare(`${CARD_SQL} WHERE p.id = ?`).get(id);
   if (!row) return null;
   const sc = scenesOf([id]).get(id) || { fit: [], unfit: [] };
-  const images = db.prepare('SELECT * FROM pose_images WHERE pose_id = ? ORDER BY sort_order, id').all(id);
+  const images = db
+    .prepare(
+      `SELECT i.* FROM pose_images i WHERE i.pose_id = ?
+       ORDER BY CASE WHEN ${REAL_IMAGE_COND} THEN 0 ELSE 1 END, i.sort_order, i.id`
+    )
+    .all(id);
   let variant = null;
   if (row.variant_pose_id) {
     const v = db.prepare(`${CARD_SQL} WHERE p.id = ?`).get(row.variant_pose_id);
@@ -164,15 +176,16 @@ export function getPoseDetail(id) {
   };
 }
 
-/** 匹配引擎所需的全部数据（单用户、千级数据量，整表载入毫秒级） */
+/** 匹配引擎所需的全部数据（单用户、千级数据量，整表载入毫秒级；P0-1 硬规则：无真图的动作永不进推荐） */
 export function loadMatchData() {
   const db = getDb();
   const rows = db
     .prepare(
       `SELECT p.*, pr.name AS prop_name,
-        (SELECT i.dimension_type FROM pose_images i WHERE i.pose_id = p.id ORDER BY i.sort_order, i.id LIMIT 1) AS dimension,
-        (SELECT COUNT(*) FROM pose_images i WHERE i.pose_id = p.id) AS image_count
-       FROM poses p JOIN props pr ON pr.id = p.main_prop_id WHERE p.status = '可用'`
+        (SELECT i.dimension_type FROM pose_images i WHERE i.pose_id = p.id AND ${REAL_IMAGE_COND} ORDER BY i.sort_order, i.id LIMIT 1) AS dimension,
+        (SELECT COUNT(*) FROM pose_images i WHERE i.pose_id = p.id AND ${REAL_IMAGE_COND}) AS real_image_count
+       FROM poses p JOIN props pr ON pr.id = p.main_prop_id
+       WHERE p.status = '可用' AND EXISTS(SELECT 1 FROM pose_images i WHERE i.pose_id = p.id AND ${REAL_IMAGE_COND})`
     )
     .all();
   const sc = scenesOf(rows.map((r) => r.id));
@@ -181,7 +194,7 @@ export function loadMatchData() {
     name: r.name,
     propName: r.prop_name,
     status: r.status,
-    hasImage: r.image_count > 0,
+    hasImage: r.real_image_count > 0,
     dimension: r.dimension || '三次元',
     source_channel: r.source_channel,
     work_title: r.work_title,
@@ -217,7 +230,8 @@ export function getDictionaries() {
   return {
     props: db
       .prepare(
-        `SELECT pr.*, (SELECT COUNT(*) FROM poses p WHERE p.main_prop_id = pr.id AND p.status = '可用') AS pose_count
+        `SELECT pr.*, (SELECT COUNT(*) FROM poses p WHERE p.main_prop_id = pr.id AND p.status = '可用'
+          AND EXISTS(SELECT 1 FROM pose_images i WHERE i.pose_id = p.id AND ${REAL_IMAGE_COND})) AS pose_count
          FROM props pr ORDER BY pr.sort_order, pr.id`
       )
       .all()

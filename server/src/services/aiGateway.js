@@ -28,7 +28,7 @@ async function callGemini({ parts, responseSchema, maxOutputTokens = 1024 }) {
   };
 
   let lastErr;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), config.gemini.timeoutMs);
     try {
@@ -40,7 +40,9 @@ async function callGemini({ parts, responseSchema, maxOutputTokens = 1024 }) {
       });
       if (!resp.ok) {
         const errText = await resp.text().catch(() => '');
-        throw new Error(`Gemini HTTP ${resp.status}: ${errText.slice(0, 240)}`);
+        const err = new Error(`Gemini HTTP ${resp.status}: ${errText.slice(0, 240)}`);
+        err.status = resp.status;
+        throw err;
       }
       const data = await resp.json();
       const rawText = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
@@ -48,7 +50,10 @@ async function callGemini({ parts, responseSchema, maxOutputTokens = 1024 }) {
       return JSON.parse(rawText);
     } catch (err) {
       lastErr = err;
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 400));
+      if (attempt < 2) {
+        const backoff = err.status === 429 ? 1500 * (attempt + 1) : 450 * (attempt + 1);
+        await new Promise((r) => setTimeout(r, backoff));
+      }
     } finally {
       clearTimeout(timer);
     }
@@ -219,27 +224,123 @@ export async function polishMatchReason({ propName, hitScenes, bestFitScore, pos
 }
 
 /**
- * 职责 3：联网采集/待审池图片自动打标签 + 二次元/电影大片「真人还原要点」生成（v2.1）
+ * 职责 3（升级版）：流水线质检 + 结构化打标合一。
+ * - 使用原生 responseSchema + enum 强约束场景词字典与主道具字典；
+ * - 服务端二次严格过滤字典外场景词（丢弃非法词，不误杀整张图）；
+ * - 同时评估是否为「只露脸自拍」、姿态清晰度与画面质量分，用于第三关质量拦截。
  */
-export async function generatePoseDraft({ imageBuffer, mimeType = 'image/webp', meta = {} }) {
+export async function inspectAndTagCandidate({ imageBuffer, mimeType = 'image/jpeg', meta = {} }) {
   const { props, scenes } = getDictionaries();
   const propNames = props.map((p) => p.name);
   const sceneNames = scenes.map((s) => s.name);
+  const sceneNameSet = new Set(sceneNames);
 
   const fallback = buildHeuristicDraft(meta, propNames);
-  if (!config.gemini.apiKey || !imageBuffer) return fallback;
+  const sanitizeResult = (raw, aiGenerated) => {
+    // 严格只保留场景元素字典内词汇；字典外词丢弃（支持同义词精准映射后校验）
+    const rawScenes = Array.isArray(raw.fit_scenes) ? raw.fit_scenes : [];
+    const normalized = normalizeSceneElements(
+      rawScenes.map((name) => ({ name, confidence: 0.9 })),
+      scenes
+    )
+      .map((e) => e.name)
+      .filter((name) => sceneNameSet.has(name));
+    const droppedSceneTerms = rawScenes.filter((s) => !sceneNameSet.has(s) && !normalized.includes(s));
 
-  const prompt = `你是专业人像摄影导演与动作拆解师。请分析这张参考图（来源频道：${meta.source_channel || '爆款'}，作品：${meta.work_title || '未知'}，角色：${meta.character_name || '无'}），输出可供真人模特现场实拍的结构化动作草稿 JSON。
+    const rawShot = String(raw.shot_type || fallback.shot_type || '半身');
+    const isFaceOnlySelfie = Boolean(raw.is_face_only_selfie) || rawShot === '特写仅露脸';
+    const shotType = rawShot === '特写仅露脸' ? '特写' : ['全身', '半身', '特写'].includes(rawShot) ? rawShot : '半身';
+    const poseClarity = Math.min(5, Math.max(1, Number(raw.pose_clarity_score ?? (isFaceOnlySelfie ? 1 : 4))));
+    const qualityScore = Math.min(5, Math.max(1, Number(raw.quality_score ?? 4)));
 
-受控约束：
-- main_prop 只能从 [${propNames.join('、')}] 中选 1 个（没有明显手持物填"空手"）。
-- fit_scenes 只能从 [${sceneNames.join('、')}] 中选 1~4 个。
-- posture_type 从 [站、坐、倚、走、回眸、卧、动态抓拍] 中选 1 个。
-- shot_type 从 [全身、半身、特写] 中选 1 个。
-- dimension_type 从 [三次元、二次元] 中选 1 个。
-- model_directive 必须是摄影师能直接念给模特听的一句话口令（20~45字，具体到下巴/眼神/肩膀/手脚）。
-- adaptation_note：若是二次元番剧图，必须把夸张透视/反重力披风转译为真人能做到的站姿、广角仰拍机位与甩衣摆技巧；若是电影剧照，提炼前景遮挡与布光影调要点。
-- variant_tip：提供同一道具同一场景下的微调备选变体一句话。`;
+    return {
+      ...fallback,
+      ...raw,
+      main_prop: propNames.includes(raw.main_prop) ? raw.main_prop : fallback.main_prop,
+      posture_type: ['站', '坐', '倚', '走', '回眸', '卧', '动态抓拍'].includes(raw.posture_type)
+        ? raw.posture_type
+        : fallback.posture_type,
+      shot_type: shotType,
+      dimension_type: raw.dimension_type === '二次元' ? '二次元' : '三次元',
+      fit_scenes: normalized.slice(0, 4),
+      dropped_scene_terms: droppedSceneTerms,
+      fit_styles: (Array.isArray(raw.fit_styles) ? raw.fit_styles : fallback.fit_styles).filter((s) => STYLES.includes(s)).slice(0, 3),
+      pose_description: String(raw.pose_description || raw.model_directive || fallback.model_directive || '').trim(),
+      difficulty: Math.min(3, Math.max(1, Number(raw.difficulty || 2))),
+      is_face_only_selfie: isFaceOnlySelfie,
+      pose_clarity_score: poseClarity,
+      quality_score: qualityScore,
+      ai_generated: aiGenerated
+    };
+  };
+
+  // 允许自动化测试注入确定性视觉输出
+  if (meta._mockVision) {
+    return sanitizeResult(meta._mockVision, true);
+  }
+
+  if (!config.gemini.apiKey || !imageBuffer) {
+    return sanitizeResult(
+      {
+        ...fallback,
+        is_face_only_selfie: false,
+        pose_clarity_score: 4,
+        quality_score: 4,
+        pose_description: `${fallback.main_prop} ${fallback.posture_type} ${fallback.name}`
+      },
+      false
+    );
+  }
+
+  const prompt = `你是专业人像摄影导演、动作拆解师与图库质检员。请分析这张候选参考图（来源频道：${meta.source_channel || '爆款'}，作品：${meta.work_title || '未知'}，标题：${meta.title || '无'}），输出严格 JSON。
+
+质检与打标硬规则：
+1. 构图质检：如果照片只是大头自拍/只露脸、或者裁切过碎看不清半身/全身肢体姿态关系，请把 is_face_only_selfie 设为 true，shot_type 设为 "特写仅露脸"，pose_clarity_score 给 1~2 分。
+2. main_prop 只能从受控道具表中选 1 个：[${propNames.join('、')}]（无明显手持道具选 "空手"）。
+3. fit_scenes 只能从场景元素受控词表中选 0~4 个，禁止自创词：[${sceneNames.join('、')}]。
+4. posture_type 只能从 [站、坐、倚、走、回眸、卧、动态抓拍] 中选 1 个。
+5. dimension_type 只能从 [三次元、二次元] 中选 1 个（真人摄影选 "三次元"，动漫/插画选 "二次元"）。
+6. pose_description 用 15~35 字客观描述人物身体朝向、手脚姿态与道具持握方式（用于与草稿动作自动配对）。
+7. model_directive 为 20~45 字可直接念给模特听的口令。`;
+
+  const schema = {
+    type: 'OBJECT',
+    properties: {
+      name: { type: 'STRING' },
+      main_prop: { type: 'STRING', enum: propNames },
+      prop_usage: { type: 'STRING' },
+      posture_type: { type: 'STRING', enum: ['站', '坐', '倚', '走', '回眸', '卧', '动态抓拍'] },
+      body_angle: { type: 'STRING' },
+      eye_direction: { type: 'STRING' },
+      pose_description: { type: 'STRING' },
+      model_directive: { type: 'STRING' },
+      adaptation_note: { type: 'STRING' },
+      camera_setup: { type: 'STRING' },
+      focal_length: { type: 'STRING' },
+      shot_type: { type: 'STRING', enum: ['全身', '半身', '特写', '特写仅露脸'] },
+      dimension_type: { type: 'STRING', enum: ['三次元', '二次元'] },
+      fit_scenes: { type: 'ARRAY', items: { type: 'STRING', enum: sceneNames } },
+      fit_styles: { type: 'ARRAY', items: { type: 'STRING', enum: STYLES } },
+      fit_outfits: { type: 'ARRAY', items: { type: 'STRING' } },
+      difficulty: { type: 'INTEGER' },
+      variant_tip: { type: 'STRING' },
+      is_face_only_selfie: { type: 'BOOLEAN' },
+      pose_clarity_score: { type: 'NUMBER' },
+      quality_score: { type: 'NUMBER' }
+    },
+    required: [
+      'name',
+      'main_prop',
+      'posture_type',
+      'shot_type',
+      'dimension_type',
+      'pose_description',
+      'model_directive',
+      'is_face_only_selfie',
+      'pose_clarity_score',
+      'quality_score'
+    ]
+  };
 
   try {
     const out = await callGemini({
@@ -247,43 +348,76 @@ export async function generatePoseDraft({ imageBuffer, mimeType = 'image/webp', 
         { text: prompt },
         { inlineData: { mimeType, data: imageBuffer.toString('base64') } }
       ],
+      responseSchema: schema,
+      maxOutputTokens: 1200
+    });
+    return sanitizeResult(out, true);
+  } catch {
+    return sanitizeResult(
+      {
+        ...fallback,
+        is_face_only_selfie: false,
+        pose_clarity_score: 4,
+        quality_score: 4,
+        pose_description: `${fallback.main_prop} ${fallback.posture_type} ${fallback.name}`
+      },
+      false
+    );
+  }
+}
+
+/**
+ * 职责 4：两阶段自动配对精排（当同道具存在多个候选草稿动作且已配 Gemini Key 时触发）。
+ */
+export async function rerankPoseCandidates({ poseDescription, draft, candidates }) {
+  if (!config.gemini.apiKey || !Array.isArray(candidates) || candidates.length < 2) return null;
+  const listText = candidates
+    .slice(0, 5)
+    .map(
+      (c, i) =>
+        `${i + 1}. id=${c.pose.id} | 动作名=${c.pose.name} | 姿态=${c.pose.posture_type} | 景别=${c.pose.shot_type} | 道具用法=${c.pose.prop_usage} | 口令=${c.pose.model_directive}`
+    )
+    .join('\n');
+
+  const prompt = `请把一张新参考图与同道具的草稿动作候选列表做精准配对，输出 JSON。
+新图描述：${poseDescription || draft.name}；道具=${draft.main_prop}（${draft.prop_usage || ''}）；姿态=${draft.posture_type}；景别=${draft.shot_type}；场景=${(draft.fit_scenes || []).join('、')}。
+候选草稿动作：
+${listText}
+
+请给每个高度相关的候选返回 bonus（-15 到 +20 分的精排修正）和一句不超过 18 字的中文匹配理由。`;
+
+  try {
+    const res = await callGemini({
+      parts: [{ text: prompt }],
       responseSchema: {
         type: 'OBJECT',
         properties: {
-          name: { type: 'STRING' },
-          main_prop: { type: 'STRING' },
-          prop_usage: { type: 'STRING' },
-          posture_type: { type: 'STRING' },
-          body_angle: { type: 'STRING' },
-          eye_direction: { type: 'STRING' },
-          model_directive: { type: 'STRING' },
-          adaptation_note: { type: 'STRING' },
-          camera_setup: { type: 'STRING' },
-          focal_length: { type: 'STRING' },
-          shot_type: { type: 'STRING' },
-          dimension_type: { type: 'STRING' },
-          fit_scenes: { type: 'ARRAY', items: { type: 'STRING' } },
-          fit_styles: { type: 'ARRAY', items: { type: 'STRING' } },
-          fit_outfits: { type: 'ARRAY', items: { type: 'STRING' } },
-          difficulty: { type: 'INTEGER' },
-          variant_tip: { type: 'STRING' }
+          rankings: {
+            type: 'ARRAY',
+            items: {
+              type: 'OBJECT',
+              properties: {
+                pose_id: { type: 'STRING' },
+                bonus: { type: 'NUMBER' },
+                reason: { type: 'STRING' }
+              },
+              required: ['pose_id', 'bonus', 'reason']
+            }
+          }
         },
-        required: ['name', 'main_prop', 'model_directive', 'adaptation_note', 'shot_type', 'variant_tip']
-      }
+        required: ['rankings']
+      },
+      maxOutputTokens: 400
     });
-
-    return {
-      ...fallback,
-      ...out,
-      main_prop: propNames.includes(out.main_prop) ? out.main_prop : fallback.main_prop,
-      fit_scenes: (out.fit_scenes || []).filter((s) => sceneNames.includes(s)).slice(0, 4),
-      dimension_type: out.dimension_type === '二次元' ? '二次元' : fallback.dimension_type,
-      difficulty: Math.min(3, Math.max(1, Number(out.difficulty || 2))),
-      ai_generated: true
-    };
+    return Array.isArray(res?.rankings) ? res.rankings : null;
   } catch {
-    return fallback;
+    return null;
   }
+}
+
+/** 兼容旧调用：生成动作草稿 */
+export async function generatePoseDraft({ imageBuffer, mimeType = 'image/webp', meta = {} }) {
+  return inspectAndTagCandidate({ imageBuffer, mimeType, meta });
 }
 
 function buildHeuristicDraft(meta = {}, propNames = ['空手']) {

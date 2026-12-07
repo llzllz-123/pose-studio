@@ -31,6 +31,7 @@ export const config = {
 };
 
 const weightsFile = path.join(SERVER_ROOT, 'config', 'match-weights.json');
+const pipelineConfigFile = path.join(SERVER_ROOT, 'config', 'pipeline-config.json');
 
 /** 匹配权重放配置文件，不硬编码；每次读取以便调参后无需重启 */
 export function loadWeights() {
@@ -39,6 +40,40 @@ export function loadWeights() {
 
 export function saveWeights(weights) {
   fs.writeFileSync(weightsFile, JSON.stringify(weights, null, 2) + '\n', 'utf8');
+}
+
+/** 管线阈值放配置文件，每次读取实时生效；支持 .env 覆盖定时同步开关 */
+export function loadPipelineConfig() {
+  const base = fs.existsSync(pipelineConfigFile)
+    ? JSON.parse(fs.readFileSync(pipelineConfigFile, 'utf8'))
+    : {};
+  return {
+    dedupMaxHamming: 5,
+    minWidth: 360,
+    minHeight: 360,
+    maxAspectRatio: 3.5,
+    minSharpness: 18,
+    minPoseClarityScore: 3,
+    minQualityScore: 2.5,
+    matchHighThreshold: 65,
+    matchMidThreshold: 40,
+    maxCandidatesPerPose: 5,
+    cooldownDays: 7,
+    workerConcurrency: 2,
+    cloudSyncEnabled: false,
+    cloudSyncHour: 3,
+    cloudSyncLimitPerSource: 30,
+    ...base,
+    ...(process.env.CLOUD_SYNC_ENABLED !== undefined
+      ? { cloudSyncEnabled: process.env.CLOUD_SYNC_ENABLED === 'true' || process.env.CLOUD_SYNC_ENABLED === '1' }
+      : {}),
+    ...(process.env.CLOUD_SYNC_HOUR !== undefined ? { cloudSyncHour: Number(process.env.CLOUD_SYNC_HOUR) } : {}),
+    ...(process.env.CLOUD_SYNC_LIMIT !== undefined ? { cloudSyncLimitPerSource: Number(process.env.CLOUD_SYNC_LIMIT) } : {})
+  };
+}
+
+export function savePipelineConfig(nextCfg) {
+  fs.writeFileSync(pipelineConfigFile, JSON.stringify(nextCfg, null, 2) + '\n', 'utf8');
 }
 
 /** 在线更新 .env 中的 GEMINI_API_KEY / GEMINI_BASE_URL / GEMINI_MODEL 并立即热生效 */

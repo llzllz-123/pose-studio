@@ -16,6 +16,12 @@ import {
   acceptInboxItem,
   ignoreInboxItem
 } from '../services/discoveryService.js';
+import {
+  listFastReviewInbox,
+  applyInboxToPose,
+  unassignInboxMatch
+} from '../services/pipelineService.js';
+import { listMissingQueue } from '../services/missingQueueService.js';
 
 export const apiRouter = express.Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
@@ -367,23 +373,33 @@ apiRouter.get('/feedback/suggestions', (_req, res) => {
   res.json(getFitAdjustmentSuggestions());
 });
 
-// —— 待审发现池（手机右滑快审 + 链接秒抓 + 四源云端同步） ——
+// —— 快审台（高分自动配对优先 + 换上真图 / 配错了 / 不要并记哈希 + 随手丢进水） ——
 apiRouter.get('/inbox', (req, res) => {
   const status = req.query.status || '待审';
-  const rows = getDb()
-    .prepare('SELECT * FROM discovery_inbox WHERE review_status = ? ORDER BY id DESC LIMIT 60')
-    .all(status)
-    .map((r) => ({
-      ...r,
-      metrics: parseJson(r.metrics_json, {}),
-      draft: parseJson(r.ai_draft_json, {})
-    }));
-  res.json(rows);
+  const tier = req.query.tier || '';
+  res.json(listFastReviewInbox({ status, tier }));
+});
+
+apiRouter.get('/missing-queue/summary', (_req, res) => {
+  const list = listMissingQueue({ includeCompleted: false });
+  res.json({
+    total: list.length,
+    withCandidates: list.filter((x) => x.candidate_count > 0).length,
+    items: list.slice(0, 50).map((x) => ({
+      pose_id: x.pose_id,
+      name: x.name,
+      prop_name: x.prop_name,
+      posture_type: x.posture_type,
+      candidate_count: x.candidate_count,
+      task_status: x.task_status,
+      cover: x.cover
+    }))
+  });
 });
 
 apiRouter.post('/inbox/parse-link', async (req, res) => {
   try {
-    const out = await parseShareLinkToInbox(req.body || {});
+    const out = await parseShareLinkToInbox({ ...(req.body || {}), source_pipe: 'C' });
     res.json(out);
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -402,13 +418,31 @@ apiRouter.post('/inbox/sync', async (req, res) => {
 apiRouter.post('/inbox/upload', upload.single('image'), async (req, res) => {
   if (!req.file?.buffer) return res.status(400).json({ error: '请选择参考图片文件' });
   const out = await ingestBufferToInbox(req.file.buffer, {
+    source_pipe: 'C',
     source_channel: req.body?.source_channel || '爆款',
     work_title: req.body?.work_title || '',
     character_name: req.body?.character_name || '',
-    source_platform: req.body?.source_platform || '手机上传',
+    source_platform: req.body?.source_platform || 'manual_upload',
     source_url: req.body?.source_url || ''
   });
   res.json(out);
+});
+
+apiRouter.post('/inbox/:id/swap', (req, res) => {
+  try {
+    const out = applyInboxToPose(Number(req.params.id), req.body?.pose_id, req.body || {});
+    res.json({ ok: true, ...out, pose: getPoseDetail(out.pose_id) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+apiRouter.post('/inbox/:id/unassign', (req, res) => {
+  try {
+    res.json(unassignInboxMatch(Number(req.params.id)));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
 });
 
 apiRouter.post('/inbox/:id/accept', (req, res) => {
@@ -421,5 +455,5 @@ apiRouter.post('/inbox/:id/accept', (req, res) => {
 });
 
 apiRouter.post('/inbox/:id/ignore', (req, res) => {
-  res.json(ignoreInboxItem(Number(req.params.id)));
+  res.json(ignoreInboxItem(Number(req.params.id), req.body?.reason || '快审淘汰'));
 });

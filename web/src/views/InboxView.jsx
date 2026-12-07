@@ -1,28 +1,56 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { RefreshCw, Link2, Upload, Check, X, Sparkles } from 'lucide-react';
-import { api, compressImageFile } from '../api.js';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  RefreshCw,
+  Link2,
+  Upload,
+  Check,
+  Trash2,
+  Shuffle,
+  Sparkles,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  AlertCircle,
+  PlusCircle,
+  LayoutGrid,
+  Zap
+} from 'lucide-react';
+import { api, compressImageFile, formatCount } from '../api.js';
 
 export default function InboxView({ dicts, onAccepted }) {
   const [items, setItems] = useState([]);
+  const [missingPoses, setMissingPoses] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [tierFilter, setTierFilter] = useState('all'); // all | high | mid | low
+  const [viewMode, setViewMode] = useState('focus'); // focus | grid
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [showIngestBar, setShowIngestBar] = useState(false);
+
+  // 随手丢 / 手动云端同步
   const [syncChannel, setSyncChannel] = useState('获奖');
   const [syncKeyword, setSyncKeyword] = useState('SWPA 索尼世界摄影奖 2026');
   const [syncing, setSyncing] = useState(false);
-
   const [shareLink, setShareLink] = useState('');
   const [linkChannel, setLinkChannel] = useState('爆款');
   const [parsingLink, setParsingLink] = useState(false);
   const [msg, setMsg] = useState('');
-  const uploadRef = useRef(null);
-
-  // 当前焦点卡片的可编辑草稿字段
+  const [busyId, setBusyId] = useState(null);
+  const [manualPosePick, setManualPosePick] = useState({});
+  const [showCreateNew, setShowCreateNew] = useState(false);
   const [draftEdits, setDraftEdits] = useState({});
+
+  const uploadRef = useRef(null);
+  const touchStartX = useRef(null);
 
   async function loadInbox() {
     setLoading(true);
     try {
-      const list = await api('/api/inbox?status=待审');
+      const [list, missingRes] = await Promise.all([
+        api('/api/inbox?status=待审'),
+        api('/api/missing-queue/summary').catch(() => ({ items: [] }))
+      ]);
       setItems(list);
+      setMissingPoses(missingRes?.items || []);
       const map = {};
       for (const it of list) {
         map[it.id] = {
@@ -42,15 +70,38 @@ export default function InboxView({ dicts, onAccepted }) {
     loadInbox();
   }, []);
 
+  const filteredItems = useMemo(() => {
+    if (tierFilter === 'all') return items;
+    return items.filter((it) => (it.match_tier || 'low') === tierFilter);
+  }, [items, tierFilter]);
+
+  useEffect(() => {
+    if (activeIdx >= filteredItems.length) {
+      setActiveIdx(Math.max(0, filteredItems.length - 1));
+    }
+  }, [filteredItems.length, activeIdx]);
+
+  const currentItem = filteredItems[activeIdx] || null;
+
+  const counts = useMemo(
+    () => ({
+      all: items.length,
+      high: items.filter((x) => x.match_tier === 'high').length,
+      mid: items.filter((x) => x.match_tier === 'mid').length,
+      low: items.filter((x) => !x.match_tier || x.match_tier === 'low').length
+    }),
+    [items]
+  );
+
   async function handleCloudSync() {
     setSyncing(true);
     setMsg('');
     try {
       const res = await api('/api/inbox/sync', {
         method: 'POST',
-        body: { channel: syncChannel, keyword: syncKeyword, limit: 2 }
+        body: { channel: syncChannel, keyword: syncKeyword, limit: 3 }
       });
-      setMsg(`已同步 ${res.count} 张「${syncChannel}」新灵感进入待审池`);
+      setMsg(`已同步 ${res.count} 张「${syncChannel}」候选图进入快审台`);
       await loadInbox();
       onAccepted?.();
     } catch (e) {
@@ -65,12 +116,16 @@ export default function InboxView({ dicts, onAccepted }) {
     setParsingLink(true);
     setMsg('');
     try {
-      await api('/api/inbox/parse-link', {
+      const res = await api('/api/inbox/parse-link', {
         method: 'POST',
         body: { shareText: shareLink, source_channel: linkChannel }
       });
       setShareLink('');
-      setMsg('链接解析并压缩入待审池成功！');
+      if (res.skipped) {
+        setMsg(`未入台：${res.reason || '已拦截'}`);
+      } else {
+        setMsg('链接抓取并过完五关流水线，已加入快审台！');
+      }
       await loadInbox();
       onAccepted?.();
     } catch (e) {
@@ -83,14 +138,25 @@ export default function InboxView({ dicts, onAccepted }) {
   async function handleUploadImage(e) {
     const raw = e.target.files?.[0];
     if (!raw) return;
-    setMsg('正在压缩并生成动作拆解草稿…');
+    setMsg('正在通过五关流水线（去重 → 质检 → 打标 → 压制 → 自动配对）…');
     try {
       const compressed = await compressImageFile(raw, 1600, 0.86);
       const fd = new FormData();
       fd.append('image', compressed);
       fd.append('source_channel', linkChannel);
+      fd.append('source_platform', 'manual_upload');
       const res = await api('/api/inbox/upload', { method: 'POST', body: fd });
-      setMsg(res.skipped ? '检测到重复图片（感知哈希已拦截）' : '已加入待审池并自动预填模特口令！');
+      if (res.skipped) {
+        setMsg(`已被流水线拦截（${res.stage}）：${res.reason}`);
+      } else {
+        const tierLabel =
+          res.match?.match_tier === 'high'
+            ? `自动高分配对到 ${res.match.matched_pose_id}（${res.match.match_score}分）`
+            : res.match?.match_tier === 'mid'
+              ? `进入待指认区（最高 ${res.match.match_score}分）`
+              : '已作为新图素材入台';
+        setMsg(`入台成功：${tierLabel}`);
+      }
       await loadInbox();
       onAccepted?.();
     } catch (err) {
@@ -100,132 +166,321 @@ export default function InboxView({ dicts, onAccepted }) {
     }
   }
 
-  async function handleAccept(item) {
-    const edit = draftEdits[item.id] || {};
-    await api(`/api/inbox/${item.id}/accept`, {
-      method: 'POST',
-      body: edit
-    });
-    setItems((prev) => prev.filter((x) => x.id !== item.id));
-    setMsg(`已采纳《${edit.name}》上架至正式动作库！`);
-    onAccepted?.();
+  async function handleSwap(item, targetPoseId) {
+    const poseId = targetPoseId || item.matched_pose_id || manualPosePick[item.id];
+    if (!poseId) {
+      setMsg('请先选择要替换真图的目标草稿动作');
+      return;
+    }
+    if (!item.source_valid) {
+      setMsg(item.source_invalid_reason || '缺失来源信息，不允许直接换上');
+      return;
+    }
+    setBusyId(item.id);
+    try {
+      await api(`/api/inbox/${item.id}/swap`, {
+        method: 'POST',
+        body: { pose_id: poseId }
+      });
+      setItems((prev) => prev.filter((x) => x.id !== item.id));
+      setMissingPoses((prev) => prev.filter((p) => p.pose_id !== poseId));
+      setMsg(`✅ 已为动作 ${poseId} 换上真图并立即转为「可用」！`);
+      setShowCreateNew(false);
+      onAccepted?.();
+    } catch (e) {
+      setMsg(e.message);
+    } finally {
+      setBusyId(null);
+    }
   }
 
-  async function handleIgnore(item) {
-    await api(`/api/inbox/${item.id}/ignore`, { method: 'POST' });
-    setItems((prev) => prev.filter((x) => x.id !== item.id));
-    setMsg('已忽略并清理临时图片文件');
-    onAccepted?.();
+  async function handleUnassign(item) {
+    setBusyId(item.id);
+    try {
+      await api(`/api/inbox/${item.id}/unassign`, { method: 'POST' });
+      setItems((prev) =>
+        prev.map((x) => (x.id === item.id ? { ...x, matched_pose_id: null, match_tier: 'mid' } : x))
+      );
+      setMsg('🔀 已退回待人工指认区');
+      if (tierFilter === 'high') {
+        setActiveIdx((i) => Math.max(0, Math.min(i, filteredItems.length - 2)));
+      } else {
+        setActiveIdx((i) => Math.min(filteredItems.length - 1, i + 1));
+      }
+    } catch (e) {
+      setMsg(e.message);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleReject(item) {
+    setBusyId(item.id);
+    try {
+      await api(`/api/inbox/${item.id}/ignore`, { method: 'POST', body: { reason: '快审台手动不要' } });
+      setItems((prev) => prev.filter((x) => x.id !== item.id));
+      setMsg('🗑 已删除该图并写入感知哈希黑名单（下次绝不复抓）');
+      setShowCreateNew(false);
+      onAccepted?.();
+    } catch (e) {
+      setMsg(e.message);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleAcceptAsNew(item) {
+    const edit = draftEdits[item.id] || {};
+    setBusyId(item.id);
+    try {
+      await api(`/api/inbox/${item.id}/accept`, { method: 'POST', body: edit });
+      setItems((prev) => prev.filter((x) => x.id !== item.id));
+      setMsg(`✨ 已另建新动作《${edit.name}》并上架！`);
+      setShowCreateNew(false);
+      onAccepted?.();
+    } catch (e) {
+      setMsg(e.message);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  // 键盘快捷键：←/→ 切换、Enter 换上、R 配错了、Delete 不要
+  useEffect(() => {
+    if (viewMode !== 'focus' || !currentItem) return;
+    const onKeyDown = (e) => {
+      const tag = e.target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setActiveIdx((i) => Math.min(filteredItems.length - 1, i + 1));
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setActiveIdx((i) => Math.max(0, i - 1));
+      } else if (e.key === 'Enter') {
+        const targetId = currentItem.matched_pose_id || manualPosePick[currentItem.id];
+        if (targetId && currentItem.source_valid && !busyId) {
+          e.preventDefault();
+          handleSwap(currentItem, targetId);
+        }
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (!busyId) {
+          e.preventDefault();
+          handleReject(currentItem);
+        }
+      } else if ((e.key === 'r' || e.key === 'R') && currentItem.matched_pose_id && !busyId) {
+        e.preventDefault();
+        handleUnassign(currentItem);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [viewMode, currentItem, filteredItems.length, manualPosePick, busyId]);
+
+  const handleTouchStart = (e) => {
+    touchStartX.current = e.touches?.[0]?.clientX ?? null;
+  };
+  const handleTouchEnd = (e) => {
+    if (touchStartX.current === null) return;
+    const endX = e.changedTouches?.[0]?.clientX ?? touchStartX.current;
+    const dx = endX - touchStartX.current;
+    touchStartX.current = null;
+    if (Math.abs(dx) < 60) return;
+    if (dx < 0) setActiveIdx((i) => Math.min(filteredItems.length - 1, i + 1));
+    else setActiveIdx((i) => Math.max(0, i - 1));
+  };
+
+  function renderSourceMeta(item) {
+    const likes = Number(item.metrics?.likes || 0);
+    const collects = Number(item.metrics?.collects || 0);
+    return (
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#6E655E]">
+        <span className="px-2 py-0.5 rounded-full bg-[#FAF7F2] border border-[#EAE2D7] font-medium">
+          📍 {item.source_platform || '缺失来源'}
+        </span>
+        {item.source_url && (
+          <a
+            href={item.source_url}
+            target="_blank"
+            rel="noreferrer"
+            className="px-2 py-0.5 rounded-full bg-[#FAF7F2] border border-[#EAE2D7] hover:border-[#E8554D] text-[#3B3531] inline-flex items-center gap-1"
+          >
+            原帖链接 <ExternalLink className="w-3 h-3" />
+          </a>
+        )}
+        {(likes > 0 || collects > 0) && (
+          <span className="px-2 py-0.5 rounded-full bg-[#FFF7F5] text-[#B93830]">
+            赞 {formatCount(likes)} · 藏 {formatCount(collects)}
+          </span>
+        )}
+        {!item.source_valid && (
+          <span className="px-2 py-0.5 rounded-full bg-[#FEF2F2] text-[#DC2626] font-semibold inline-flex items-center gap-1">
+            <AlertCircle className="w-3 h-3" /> {item.source_invalid_reason}
+          </span>
+        )}
+      </div>
+    );
   }
 
   return (
     <div className="space-y-4 pb-24">
-      {/* 顶部三大采集入库通道（云端订阅 + 分享链接秒抓 + 截图直传） */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-        <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 space-y-2.5">
-          <div className="text-sm font-bold text-[#221F1D] flex items-center gap-1.5">
-            <Sparkles className="w-4 h-4 text-[#E8554D]" />
-            云端联网拉取（番剧主角 / 电影大片 / 获奖人像）
-          </div>
-          <div className="flex gap-2 flex-wrap">
-            <select
-              value={syncChannel}
-              onChange={(e) => {
-                const v = e.target.value;
-                setSyncChannel(v);
-                setSyncKeyword(v === '番剧' ? '葬送的芙莉莲' : v === '电影' ? '重庆森林' : v === '获奖' ? 'Sony Portrait' : '春日写真');
-              }}
-              className="min-h-[40px] px-3 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs font-medium"
-            >
-              <option value="番剧">✨ 二次元番剧主角</option>
-              <option value="电影">🎬 电影大片剧照</option>
-              <option value="获奖">🏆 国际获奖人像</option>
-              <option value="爆款">🔥 当季高藏趋势</option>
-            </select>
-            <input
-              type="text"
-              value={syncKeyword}
-              onChange={(e) => setSyncKeyword(e.target.value)}
-              placeholder="输入番剧名 / 电影名（如：葬送的芙莉莲）"
-              className="flex-1 min-w-[150px] min-h-[40px] px-3.5 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs"
-            />
-            <button
-              type="button"
-              onClick={handleCloudSync}
-              disabled={syncing}
-              className="min-h-[40px] px-4 rounded-full bg-[#E8554D] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              {syncing ? '拉取中…' : '联网同步'}
-            </button>
-          </div>
-          {syncChannel === '获奖' && (
-            <div className="flex flex-wrap gap-1.5 pt-1">
-              {[
-                'SWPA 索尼世界摄影奖 2026',
-                'Monochrome 黑白人像奖 2025',
-                'IPA 国际摄影奖 2025',
-                'Taylor Wessing 泰勒·韦辛',
-                'LensCulture 人像奖',
-                'HIPA 哈姆丹人像奖',
-                'IPPA 手机人像奖'
-              ].map((aw) => (
-                <button
-                  key={aw}
-                  type="button"
-                  onClick={() => setSyncKeyword(aw)}
-                  className={`px-2.5 py-1 rounded-full text-[11px] border ${
-                    syncKeyword === aw ? 'bg-[#FFF1F0] text-[#E8554D] border-[#E8554D]' : 'bg-[#FAF7F2] text-[#6E655E] border-[#E7DFD4]'
-                  }`}
-                >
-                  🏆 {aw}
-                </button>
-              ))}
-            </div>
-          )}
+      {/* 顶部快审控制台头部 */}
+      <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="font-editorial text-lg font-bold text-[#221F1D] flex items-center gap-2">
+            ⚡ 候选真图快审台
+            <span className="text-xs font-sans font-semibold px-2.5 py-0.5 rounded-full bg-[#FFF1F0] text-[#E8554D]">
+              待审 {counts.all} · 高分配对 {counts.high}
+            </span>
+          </h2>
+          <p className="text-xs text-[#7A716A] mt-0.5">
+            缺图队列剩 <b>{missingPoses.length}</b> 个动作待补真图 · 快捷键：
+            <kbd className="px-1.5 py-0.5 mx-0.5 rounded bg-[#FAF7F2] border border-[#E5DDD2] font-mono">←/→</kbd> 切换 ·
+            <kbd className="px-1.5 py-0.5 mx-0.5 rounded bg-[#FAF7F2] border border-[#E5DDD2] font-mono">Enter</kbd> 换上 ·
+            <kbd className="px-1.5 py-0.5 mx-0.5 rounded bg-[#FAF7F2] border border-[#E5DDD2] font-mono">Del</kbd> 不要
+          </p>
         </div>
 
-        <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 space-y-2.5">
-          <div className="text-sm font-bold text-[#221F1D] flex items-center gap-1.5">
-            <Link2 className="w-4 h-4 text-[#E8554D]" />
-            爆款分享链接秒抓 / 手机截图直传（防风控不伤服务器）
-          </div>
-          <div className="flex gap-2 flex-wrap">
-            <select
-              value={linkChannel}
-              onChange={(e) => setLinkChannel(e.target.value)}
-              className="min-h-[40px] px-2.5 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs"
-            >
-              <option value="爆款">🔥 爆款</option>
-              <option value="电影">🎬 电影</option>
-              <option value="番剧">✨ 番剧</option>
-              <option value="获奖">🏆 获奖</option>
-            </select>
-            <input
-              type="text"
-              value={shareLink}
-              onChange={(e) => setShareLink(e.target.value)}
-              placeholder="粘贴作品链接或图片直链 URL…"
-              className="flex-1 min-w-[140px] min-h-[40px] px-3.5 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs"
-            />
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowIngestBar((v) => !v)}
+            className="min-h-[40px] px-3.5 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs font-semibold inline-flex items-center gap-1.5"
+          >
+            <Upload className="w-3.5 h-3.5 text-[#E8554D]" />
+            {showIngestBar ? '收起进水入口' : '随手丢 / 手动同步'}
+          </button>
+          <div className="inline-flex bg-[#FAF7F2] p-1 rounded-full border border-[#E5DDD2]">
             <button
               type="button"
-              onClick={handleParseLink}
-              disabled={parsingLink}
-              className="min-h-[40px] px-3.5 rounded-full bg-[#221F1D] text-white text-xs font-semibold"
+              onClick={() => setViewMode('focus')}
+              className={`min-h-[34px] px-3 rounded-full text-xs font-semibold inline-flex items-center gap-1 ${
+                viewMode === 'focus' ? 'bg-[#221F1D] text-white' : 'text-[#5E554E]'
+              }`}
             >
-              秒抓
+              <Zap className="w-3.5 h-3.5" /> 连续快审
             </button>
-            <input ref={uploadRef} type="file" accept="image/*" onChange={handleUploadImage} className="hidden" />
             <button
               type="button"
-              onClick={() => uploadRef.current?.click()}
-              className="min-h-[40px] px-3.5 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs font-medium inline-flex items-center gap-1"
+              onClick={() => setViewMode('grid')}
+              className={`min-h-[34px] px-3 rounded-full text-xs font-semibold inline-flex items-center gap-1 ${
+                viewMode === 'grid' ? 'bg-[#221F1D] text-white' : 'text-[#5E554E]'
+              }`}
             >
-              <Upload className="w-3.5 h-3.5" /> 传截图
+              <LayoutGrid className="w-3.5 h-3.5" /> 列表
             </button>
           </div>
         </div>
+      </div>
+
+      {/* 可折叠进水入口（进水管 C 随手丢 + 手动云端同步） */}
+      {showIngestBar && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 space-y-2.5">
+            <div className="text-sm font-bold text-[#221F1D] flex items-center gap-1.5">
+              <Link2 className="w-4 h-4 text-[#E8554D]" />
+              进水管 C：分享链接秒抓 / 手机截图直传
+            </div>
+            <div className="flex gap-2 flex-wrap">
+              <select
+                value={linkChannel}
+                onChange={(e) => setLinkChannel(e.target.value)}
+                className="min-h-[44px] px-3 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs"
+              >
+                <option value="爆款">🔥 爆款</option>
+                <option value="电影">🎬 电影</option>
+                <option value="番剧">✨ 番剧</option>
+                <option value="获奖">🏆 获奖</option>
+              </select>
+              <input
+                type="text"
+                value={shareLink}
+                onChange={(e) => setShareLink(e.target.value)}
+                placeholder="粘贴作品链接或图片直链 URL…"
+                className="flex-1 min-w-[140px] min-h-[44px] px-3.5 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs"
+              />
+              <button
+                type="button"
+                onClick={handleParseLink}
+                disabled={parsingLink}
+                className="min-h-[44px] px-4 rounded-full bg-[#221F1D] text-white text-xs font-semibold"
+              >
+                秒抓
+              </button>
+              <input ref={uploadRef} type="file" accept="image/*" onChange={handleUploadImage} className="hidden" />
+              <button
+                type="button"
+                onClick={() => uploadRef.current?.click()}
+                className="min-h-[44px] px-4 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs font-medium inline-flex items-center gap-1"
+              >
+                <Upload className="w-3.5 h-3.5" /> 传截图
+              </button>
+            </div>
+          </div>
+
+          <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 space-y-2.5">
+            <div className="text-sm font-bold text-[#221F1D] flex items-center gap-1.5">
+              <Sparkles className="w-4 h-4 text-[#E8554D]" />
+              进水管 A：手动云端拉取（过五关流水线）
+            </div>
+            <div className="flex gap-2 flex-wrap">
+              <select
+                value={syncChannel}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setSyncChannel(v);
+                  setSyncKeyword(v === '番剧' ? '葬送的芙莉莲' : v === '电影' ? '重庆森林' : v === '获奖' ? 'SWPA 索尼世界摄影奖 2026' : 'portrait pose');
+                }}
+                className="min-h-[44px] px-3 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs font-medium"
+              >
+                <option value="获奖">🏆 国际获奖人像</option>
+                <option value="番剧">✨ 二次元番剧</option>
+                <option value="电影">🎬 电影剧照</option>
+                <option value="图库">📷 公开图库按词搜</option>
+              </select>
+              <input
+                type="text"
+                value={syncKeyword}
+                onChange={(e) => setSyncKeyword(e.target.value)}
+                placeholder="输入关键词 / 作品名"
+                className="flex-1 min-w-[140px] min-h-[44px] px-3.5 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs"
+              />
+              <button
+                type="button"
+                onClick={handleCloudSync}
+                disabled={syncing}
+                className="min-h-[44px] px-4 rounded-full bg-[#E8554D] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                {syncing ? '同步中…' : '立即拉取'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 分组过滤胶囊 */}
+      <div className="flex gap-2 overflow-x-auto no-scrollbar">
+        {[
+          ['all', `全部待审 (${counts.all})`],
+          ['high', `🎯 高分自动配对 (${counts.high})`],
+          ['mid', `🔍 待人工指认 (${counts.mid})`],
+          ['low', `✨ 新图素材 (${counts.low})`]
+        ].map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => {
+              setTierFilter(key);
+              setActiveIdx(0);
+            }}
+            className={`min-h-[40px] px-4 rounded-full text-xs font-semibold whitespace-nowrap border ${
+              tierFilter === key ? 'bg-[#E8554D] text-white border-[#E8554D]' : 'bg-white text-[#4A433D] border-[#E7DFD4]'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
       {msg && (
@@ -234,109 +489,353 @@ export default function InboxView({ dicts, onAccepted }) {
         </div>
       )}
 
-      {/* 待审发现池快审卡片列表（支持微调口令后一键采纳上架，或忽略自动删废图省硬盘） */}
-      <div className="space-y-3">
-        <div className="text-xs font-semibold text-[#6E655E] px-1">
-          📥 待审发现池（剩余 {items.length} 张 · 采纳后立即进入「动作大全」与「实景匹配」，忽略则自动清理释放硬盘）
+      {loading ? (
+        <div className="rounded-[20px] bg-white p-10 text-center text-xs text-[#7A716A]">加载快审候选池中…</div>
+      ) : filteredItems.length === 0 ? (
+        <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-10 text-center space-y-2">
+          <div className="font-editorial text-lg font-bold">当前分组已全部审完！</div>
+          <p className="text-xs text-[#7A716A]">
+            可点击右上角「随手丢 / 手动同步」进图，或运行本地脚本 <code className="px-1.5 py-0.5 rounded bg-[#FAF7F2]">scripts\collect_for_missing.bat</code> 按缺图队列批量补图。
+          </p>
         </div>
-
-        {loading ? (
-          <div className="rounded-[20px] bg-white p-8 text-center text-xs text-[#7A716A]">加载待审池中…</div>
-        ) : items.length === 0 ? (
-          <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-10 text-center space-y-2">
-            <div className="font-editorial text-lg font-bold">待审池已全部审完！</div>
-            <p className="text-xs text-[#7A716A]">可在上方输入新番剧/电影名点击「联网同步」，或上传手机保存的高赞姿势截图。</p>
+      ) : viewMode === 'focus' && currentItem ? (
+        /* —— 连续快审主卡片（并排对比新图 vs 插画 + 三大 ≥48px 按钮 + 滑动切换） —— */
+        <div
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
+          className="rounded-[24px] bg-white border border-[#EFEAE2] shadow-[0_6px_24px_rgba(34,31,29,0.06)] overflow-hidden"
+        >
+          {/* 进度条 + 左右切换 */}
+          <div className="px-4 py-3 bg-[#FAF7F2] border-b border-[#EFEAE2] flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="font-bold text-[#221F1D]">
+                第 {activeIdx + 1} / {filteredItems.length} 张
+              </span>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                  currentItem.match_tier === 'high'
+                    ? 'bg-[#E8F5E9] text-[#2E7D32]'
+                    : currentItem.match_tier === 'mid'
+                      ? 'bg-[#FFF8E1] text-[#B26A00]'
+                      : 'bg-[#F3F4F6] text-[#5E554E]'
+                }`}
+              >
+                {currentItem.match_tier === 'high'
+                  ? `🎯 自动高分配对 · ${currentItem.match_score}分`
+                  : currentItem.match_tier === 'mid'
+                    ? `🔍 待人工指认 · ${currentItem.match_score}分`
+                    : '✨ 新图素材'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={activeIdx <= 0}
+                onClick={() => setActiveIdx((i) => Math.max(0, i - 1))}
+                className="min-h-[36px] min-w-[36px] rounded-full bg-white border border-[#E5DDD2] inline-flex items-center justify-center disabled:opacity-40"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                disabled={activeIdx >= filteredItems.length - 1}
+                onClick={() => setActiveIdx((i) => Math.min(filteredItems.length - 1, i + 1))}
+                className="min-h-[36px] min-w-[36px] rounded-full bg-white border border-[#E5DDD2] inline-flex items-center justify-center disabled:opacity-40"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
           </div>
-        ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-            {items.map((it) => {
-              const ed = draftEdits[it.id] || {};
-              return (
-                <div key={it.id} className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 flex flex-col sm:flex-row gap-4">
-                  <div className="w-full sm:w-40 h-56 sm:h-auto rounded-[16px] overflow-hidden bg-[#F2ECE4] shrink-0 relative">
-                    {it.thumb_path && <img src={it.thumb_path} alt={ed.name} className="w-full h-full object-cover" />}
-                    <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full text-[11px] bg-black/55 text-white">
-                      {it.source_channel} · {it.dimension_type}
-                    </span>
+
+          <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
+            {/* 左：新抓候选真图 */}
+            <div className="lg:col-span-5 space-y-2">
+              <div className="text-xs font-bold text-[#221F1D] flex items-center justify-between">
+                <span>🆕 新抓候选真图</span>
+                <span className="text-[11px] font-normal text-[#7A716A]">
+                  {currentItem.width}×{currentItem.height} · {currentItem.draft?.main_prop || '空手'} · {currentItem.draft?.posture_type || '站'}
+                </span>
+              </div>
+              <div className="aspect-[3/4] max-h-[440px] w-full rounded-[18px] overflow-hidden bg-[#F2ECE4] relative">
+                {currentItem.large_path || currentItem.thumb_path ? (
+                  <img
+                    src={currentItem.large_path || currentItem.thumb_path}
+                    alt="新候选真图"
+                    className="w-full h-full object-contain bg-[#F7F3EC]"
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center text-xs text-[#8A817A]">无图</div>
+                )}
+                <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full text-[11px] bg-black/55 text-white">
+                  {currentItem.source_channel} · {currentItem.dimension_type}
+                </span>
+              </div>
+              {renderSourceMeta(currentItem)}
+            </div>
+
+            {/* 中/右：目标草稿动作 + 当前插画占位图 + 配对理由 + 操作区 */}
+            <div className="lg:col-span-7 flex flex-col justify-between space-y-4">
+              <div className="space-y-3">
+                {/* 并排目标动作信息 */}
+                <div className="rounded-[18px] bg-[#FAF7F2] border border-[#EAE2D7] p-3.5 flex gap-3.5 items-start">
+                  <div className="w-24 h-32 rounded-xl overflow-hidden bg-[#EFE8DD] shrink-0 flex items-center justify-center relative">
+                    {currentItem.matched_pose_cover?.thumb ? (
+                      <>
+                        <img
+                          src={currentItem.matched_pose_cover.thumb}
+                          alt="当前占位图"
+                          className="w-full h-full object-cover"
+                        />
+                        <span className="absolute bottom-1 inset-x-1 text-center py-0.5 rounded bg-black/60 text-white text-[9px]">
+                          当前占位
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-[11px] text-[#8A817A] text-center px-2">暂无旧图<br />草稿动作</span>
+                    )}
                   </div>
 
-                  <div className="flex-1 flex flex-col justify-between space-y-2.5 text-xs">
-                    <div className="space-y-2">
-                      {(it.work_title || it.character_name || it.source_platform) && (
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#7A716A]">
-                          <span className="px-2 py-0.5 rounded-full bg-[#FAF7F2] border border-[#EAE2D7]">
-                            {it.source_platform || '联网发现'}
+                  <div className="flex-1 min-w-0 space-y-1.5">
+                    {currentItem.matched_pose_id ? (
+                      <>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-mono text-xs px-2 py-0.5 rounded bg-white border border-[#E5DDD2] text-[#6E655E]">
+                            {currentItem.matched_pose_id}
                           </span>
-                          {(it.work_title || it.character_name) && (
-                            <span className="px-2 py-0.5 rounded-full bg-[#F4F2FF] text-[#5B4FCF] font-medium">
-                              #{it.work_title || '角色灵感'}
-                              {it.character_name ? ` · ${it.character_name}` : ''}
-                            </span>
-                          )}
+                          <h3 className="font-editorial text-base font-bold text-[#221F1D]">
+                            {currentItem.matched_pose_name}
+                          </h3>
                         </div>
-                      )}
+                        <div className="text-xs text-[#6E655E]">
+                          主道具：<b>{currentItem.matched_prop_name}</b> · 姿态：{currentItem.matched_posture_type} · 景别：{currentItem.matched_shot_type}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-bold text-[#221F1D]">尚未锁定单一动作 · 可从下方选草稿动作换图</div>
+                        <select
+                          value={manualPosePick[currentItem.id] || ''}
+                          onChange={(e) => setManualPosePick((m) => ({ ...m, [currentItem.id]: e.target.value }))}
+                          className="w-full min-h-[40px] px-3 rounded-xl bg-white border border-[#E5DDD2] text-xs"
+                        >
+                          <option value="">-- 选择缺图队列中的草稿动作 --</option>
+                          {missingPoses.map((mp) => (
+                            <option key={mp.pose_id} value={mp.pose_id}>
+                              [{mp.pose_id}] {mp.name}（{mp.prop_name} · {mp.posture_type}）
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {/* 配对理由标签 */}
+                    {currentItem.match_reason && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {currentItem.match_reason.split(' · ').map((tag, i) => (
+                          <span key={i} className="px-2 py-0.5 rounded-full text-[11px] bg-white border border-[#E5DDD2] text-[#4A433D]">
+                            ✓ {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Top-3 备选动作一键改绑（避免多走一次待指认区） */}
+                {Array.isArray(currentItem.candidate_matches) && currentItem.candidate_matches.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold text-[#7A716A]">
+                      💡 备选高相关草稿动作（点一下直接改配并转「可用」）：
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {currentItem.candidate_matches.map((cand) => (
+                        <button
+                          key={cand.pose_id}
+                          type="button"
+                          disabled={!currentItem.source_valid || busyId === currentItem.id}
+                          onClick={() => handleSwap(currentItem, cand.pose_id)}
+                          className={`min-h-[36px] px-3 rounded-full text-xs border inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
+                            cand.pose_id === currentItem.matched_pose_id
+                              ? 'bg-[#FFF1F0] border-[#E8554D] text-[#B93830] font-semibold'
+                              : 'bg-white border-[#E5DDD2] hover:border-[#E8554D] text-[#3B3531]'
+                          }`}
+                        >
+                          <span>{cand.pose_id} {cand.pose_name}</span>
+                          <span className="text-[10px] opacity-75">{cand.score}分</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Gemini 打标摘要 */}
+                <div className="rounded-xl bg-[#FAF7F2]/70 border border-[#EFEAE2] p-3 text-xs space-y-1">
+                  <div className="font-semibold text-[#4A433D]">
+                    AI 打标草稿：{currentItem.draft?.main_prop || '空手'} · {currentItem.draft?.posture_type || '站'} · {currentItem.draft?.shot_type || '半身'}
+                    {(currentItem.draft?.fit_scenes || []).length > 0 && ` · 场景：${currentItem.draft.fit_scenes.join('、')}`}
+                  </div>
+                  {currentItem.draft?.pose_description && (
+                    <div className="text-[#6E655E]">姿态描述：{currentItem.draft.pose_description}</div>
+                  )}
+                </div>
+
+                {/* 另建新动作折叠表单（适用于低分新图素材） */}
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateNew((v) => !v)}
+                    className="text-xs text-[#6E655E] hover:text-[#E8554D] inline-flex items-center gap-1 font-medium"
+                  >
+                    <PlusCircle className="w-3.5 h-3.5" />
+                    {showCreateNew ? '收起另建新动作' : '这张图适合作为新动作？展开直接另建上架'}
+                  </button>
+                  {showCreateNew && (
+                    <div className="mt-2 p-3 rounded-xl bg-[#FAF7F2] border border-[#E5DDD2] space-y-2 text-xs">
                       <div className="flex gap-2">
                         <input
                           type="text"
-                          value={ed.name || ''}
-                          onChange={(e) => setDraftEdits((m) => ({ ...m, [it.id]: { ...ed, name: e.target.value } }))}
-                          className="flex-1 min-h-[36px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E7DFD4] font-semibold text-sm"
+                          value={draftEdits[currentItem.id]?.name || ''}
+                          onChange={(e) =>
+                            setDraftEdits((m) => ({
+                              ...m,
+                              [currentItem.id]: { ...(m[currentItem.id] || {}), name: e.target.value }
+                            }))
+                          }
+                          placeholder="新动作名称"
+                          className="flex-1 min-h-[38px] px-3 rounded-lg bg-white border border-[#E5DDD2]"
                         />
                         <select
-                          value={ed.main_prop || '空手'}
-                          onChange={(e) => setDraftEdits((m) => ({ ...m, [it.id]: { ...ed, main_prop: e.target.value } }))}
-                          className="min-h-[36px] px-2.5 rounded-xl bg-[#FAF7F2] border border-[#E7DFD4]"
+                          value={draftEdits[currentItem.id]?.main_prop || '空手'}
+                          onChange={(e) =>
+                            setDraftEdits((m) => ({
+                              ...m,
+                              [currentItem.id]: { ...(m[currentItem.id] || {}), main_prop: e.target.value }
+                            }))
+                          }
+                          className="min-h-[38px] px-2.5 rounded-lg bg-white border border-[#E5DDD2]"
                         >
                           {(dicts.props || []).map((p) => (
                             <option key={p.id} value={p.name}>{p.name}</option>
                           ))}
                         </select>
                       </div>
-
-                      <div>
-                        <label className="block text-[11px] text-[#7A716A] mb-0.5">模特动作口令（可微调）：</label>
-                        <textarea
-                          rows={2}
-                          value={ed.model_directive || ''}
-                          onChange={(e) => setDraftEdits((m) => ({ ...m, [it.id]: { ...ed, model_directive: e.target.value } }))}
-                          className="w-full p-2.5 rounded-xl bg-[#FAF7F2] border border-[#E7DFD4] leading-relaxed"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-[11px] text-[#7A716A] mb-0.5">真人实拍还原 / 光影要点：</label>
-                        <textarea
-                          rows={2}
-                          value={ed.adaptation_note || ''}
-                          onChange={(e) => setDraftEdits((m) => ({ ...m, [it.id]: { ...ed, adaptation_note: e.target.value } }))}
-                          className="w-full p-2.5 rounded-xl bg-[#FFF8F6] border border-[#F2D5D0] leading-relaxed"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="pt-2 flex items-center gap-2.5">
+                      <textarea
+                        rows={2}
+                        value={draftEdits[currentItem.id]?.model_directive || ''}
+                        onChange={(e) =>
+                          setDraftEdits((m) => ({
+                            ...m,
+                            [currentItem.id]: { ...(m[currentItem.id] || {}), model_directive: e.target.value }
+                          }))
+                        }
+                        placeholder="模特口令"
+                        className="w-full p-2 rounded-lg bg-white border border-[#E5DDD2]"
+                      />
                       <button
                         type="button"
-                        onClick={() => handleIgnore(it)}
-                        className="min-h-[40px] px-4 rounded-full bg-[#FAF7F2] hover:bg-[#EFE9DF] text-[#5E554E] font-medium inline-flex items-center gap-1"
+                        disabled={!currentItem.source_valid || busyId === currentItem.id}
+                        onClick={() => handleAcceptAsNew(currentItem)}
+                        className="min-h-[40px] px-4 rounded-full bg-[#221F1D] text-white font-semibold disabled:opacity-50"
                       >
-                        <X className="w-4 h-4" /> 忽略淘汰
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleAccept(it)}
-                        className="flex-1 min-h-[40px] rounded-full bg-[#E8554D] hover:bg-[#D9463E] text-white font-semibold inline-flex items-center justify-center gap-1"
-                      >
-                        <Check className="w-4 h-4" /> 采纳上架
+                        ✨ 另建新动作并直接上架
                       </button>
                     </div>
-                  </div>
+                  )}
                 </div>
-              );
-            })}
+              </div>
+
+              {/* 三大核心快审按钮（均 >= 48px 触控区） */}
+              <div className="pt-2 border-t border-[#F3EEE6] grid grid-cols-3 gap-2.5">
+                <button
+                  type="button"
+                  disabled={busyId === currentItem.id}
+                  onClick={() => handleReject(currentItem)}
+                  className="min-h-[48px] px-3 rounded-2xl bg-[#FAF7F2] hover:bg-[#FEE2E2] hover:text-[#B91C1C] border border-[#E5DDD2] text-[#5E554E] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Trash2 className="w-4 h-4" /> 不要
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busyId === currentItem.id || !currentItem.matched_pose_id}
+                  onClick={() => handleUnassign(currentItem)}
+                  className="min-h-[48px] px-3 rounded-2xl bg-[#FFF8E1] hover:bg-[#FFECB3] border border-[#F0D38A] text-[#9A5B13] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-45 transition-colors"
+                >
+                  <Shuffle className="w-4 h-4" /> 配错了
+                </button>
+
+                <button
+                  type="button"
+                  disabled={
+                    busyId === currentItem.id ||
+                    !currentItem.source_valid ||
+                    !(currentItem.matched_pose_id || manualPosePick[currentItem.id])
+                  }
+                  onClick={() => handleSwap(currentItem)}
+                  className="min-h-[48px] px-3 rounded-2xl bg-[#E8554D] hover:bg-[#D9463E] text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-45 shadow-xs transition-colors"
+                >
+                  <Check className="w-4 h-4" /> 换上这张
+                </button>
+              </div>
+            </div>
           </div>
-        )}
-      </div>
+        </div>
+      ) : (
+        /* —— 网格总览模式 —— */
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          {filteredItems.map((it, idx) => (
+            <div key={it.id} className="rounded-[20px] bg-white border border-[#EFEAE2] p-3.5 flex gap-3.5">
+              <div
+                onClick={() => {
+                  setActiveIdx(idx);
+                  setViewMode('focus');
+                }}
+                className="w-28 h-36 rounded-xl overflow-hidden bg-[#F2ECE4] shrink-0 cursor-pointer relative"
+              >
+                {it.thumb_path && <img src={it.thumb_path} alt="候选图" className="w-full h-full object-cover" />}
+                <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/60 text-white text-[10px]">
+                  {it.match_score}分
+                </span>
+              </div>
+              <div className="flex-1 min-w-0 flex flex-col justify-between text-xs space-y-2">
+                <div className="space-y-1">
+                  <div className="font-bold text-[#221F1D] truncate">
+                    {it.matched_pose_id ? `🎯 ${it.matched_pose_id} ${it.matched_pose_name}` : it.draft?.name || '待指认新图'}
+                  </div>
+                  <div className="text-[11px] text-[#7A716A] line-clamp-2">{it.match_reason}</div>
+                  {renderSourceMeta(it)}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleReject(it)}
+                    className="min-h-[44px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E5DDD2] text-[#5E554E] font-semibold"
+                  >
+                    不要
+                  </button>
+                  {it.matched_pose_id && (
+                    <button
+                      type="button"
+                      onClick={() => handleUnassign(it)}
+                      className="min-h-[44px] px-3 rounded-xl bg-[#FFF8E1] text-[#9A5B13] font-semibold"
+                    >
+                      配错了
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!it.source_valid || !it.matched_pose_id}
+                    onClick={() => handleSwap(it)}
+                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#E8554D] text-white font-semibold disabled:opacity-45"
+                  >
+                    ✅ 换上这张
+                  </button>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

@@ -55,11 +55,42 @@ npm test
   ```powershell
   scripts\collect_with_gallery_dl.bat "https://monoawards.com/winners-gallery/monochrome-awards-2025/professional/portrait/" 获奖
   ```
-- **批量扫抖音 / 小红书高藏姿势（`MediaCrawler`）**：
+- **按缺图队列一键低频补图（推荐，进水管 B 总入口）**：
+  系统会自动根据「库管理 → 缺图清单」优先级拉取中英文关键词，每词上限 9 张、低频间隔采集并自动推入快审台：
+  ```powershell
+  # 直接连接本地服务拉取缺图队列（默认采集小红书，可传 dy 切换抖音）
+  scripts\collect_for_missing.bat xhs
+
+  # 或使用后台「缺图清单」导出的 JSON/CSV 关键词文件
+  scripts\collect_for_missing.bat xhs missing-keywords.json
+
+  # 仅做拉取与环境预检（不真正触发爬虫）
+  node scripts\collect_for_missing.mjs --dry-run
+  ```
+- **批量扫抖音 / 小红书高藏姿势（手工目录推送）**：
   进入 `tools\MediaCrawler` 按其 README 扫码采集图片到本地后，直接执行：
   ```powershell
   scripts\push_mediacrawler.bat "你的采集图片目录"
   ```
-  脚本会自动完成 `dHash` 感知哈希去重、双档 WebP 压制并推入网页右上角 **「发现新图」** 待审池！
+  脚本会自动完成 `dHash`（含镜像与拒绝黑名单）去重、本地+视觉质量关、双档 WebP 压制与自动配对，并推入 **「发现新图」快审台**！
+
+### 3. 配置 Windows 任务计划程序（每周自动运行一次补图）
+1. **前提**：先进入 `tools\MediaCrawler` 手动扫码登录一次，确保登录态已保存到 `browser_data`（个人自用、低频，不含任何绕过验证码逻辑）。
+2. **命令行一键注册每周日 22:00 自动执行**（以管理员或当前用户在 PowerShell 中运行）：
+   ```powershell
+   schtasks /Create /SC WEEKLY /D SUN /ST 22:00 /TN "PoseStudio-CollectMissing" /TR "cmd.exe /c C:\Users\22187\Desktop\renxiangpaizhao\scripts\collect_for_missing.bat xhs" /F
+   ```
+3. **或在图形界面配置**：打开「任务计划程序」→ 创建基本任务 → 触发器选「每周」→ 操作选「启动程序」，程序填 `C:\Users\22187\Desktop\renxiangpaizhao\scripts\collect_for_missing.bat`，起始于填 `C:\Users\22187\Desktop\renxiangpaizhao`。
+4. 若某次定时运行提示登录态失效，重新扫码刷新一次即可。
+
+### 4. 开启云端每日定时自动同步（进水管 A）
+在根目录 `.env` 中配置即可启用内置每日凌晨定时任务（默认关闭，开启后每天按缺图队列低频拉取，每源上限 30 张）：
+```env
+CLOUD_SYNC_ENABLED=true
+CLOUD_SYNC_HOUR=3
+CLOUD_SYNC_LIMIT=30
+```
+也可以在网页端 **「库管理 → 缺图清单 & 管线」** 随时点击 **「立即按缺图跑一次云端同步」** 手动触发。
+
 
 

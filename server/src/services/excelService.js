@@ -304,10 +304,12 @@ export async function importWorkbookBuffer(buffer, { generatePlaceholder = false
         propIdOf.set(propName, pid);
       }
 
-      const existingImgCount = db.prepare('SELECT COUNT(*) AS n FROM pose_images WHERE pose_id = ?').get(id).n;
+      const existingRealImgCount = db
+        .prepare(`SELECT COUNT(*) AS n FROM pose_images WHERE pose_id = ? AND image_kind = 'real' AND is_placeholder = 0`)
+        .get(id).n;
       let status = ['草稿', '可用', '停用'].includes(r['状态']) ? r['状态'] : '草稿';
-      if (existingImgCount === 0 && !generatePlaceholder && status === '可用') {
-        // 说明书 5.1 硬性规则：无参考图的动作不得设为"可用"
+      if (existingRealImgCount === 0 && status === '可用') {
+        // P0-1 硬性规则：无真实参考图（仅有插画或无图）的动作不得设为"可用"
         status = '草稿';
       }
 
@@ -385,7 +387,8 @@ export async function importWorkbookBuffer(buffer, { generatePlaceholder = false
         if (sid) db.prepare(`INSERT OR IGNORE INTO pose_scenes (pose_id, scene_element_id, kind) VALUES (?, ?, 'unfit')`).run(id, sid);
       }
 
-      if (existingImgCount === 0 && generatePlaceholder) {
+      const totalImgCount = db.prepare('SELECT COUNT(*) AS n FROM pose_images WHERE pose_id = ?').get(id).n;
+      if (totalImgCount === 0 && generatePlaceholder) {
         needPlaceholder.push({
           id,
           name,
@@ -409,8 +412,8 @@ export async function importWorkbookBuffer(buffer, { generatePlaceholder = false
     const processed = await processImage(Buffer.from(svg), { sub: 'poses', prefix: item.id.toLowerCase() });
     getDb()
       .prepare(
-        `INSERT INTO pose_images (pose_id, thumb_path, large_path, width, height, dimension_type, source_platform, likes, collects, is_self_use_only, is_placeholder, phash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+        `INSERT INTO pose_images (pose_id, thumb_path, large_path, width, height, image_type, image_kind, dimension_type, source_platform, likes, collects, is_self_use_only, is_placeholder, phash, phash_flip, sort_order)
+         VALUES (?, ?, ?, ?, ?, '示意插画', 'illustration', ?, ?, ?, ?, ?, 1, ?, ?, 999)`
       )
       .run(
         item.id,
@@ -423,7 +426,8 @@ export async function importWorkbookBuffer(buffer, { generatePlaceholder = false
         item.likes,
         item.collects,
         item.selfUse,
-        processed.phash
+        processed.phash,
+        processed.phash_flip || ''
       );
     stats.placeholdersGenerated++;
   }
