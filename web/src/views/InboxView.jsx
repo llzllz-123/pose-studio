@@ -20,6 +20,7 @@ import { api, compressImageFile, formatCount } from '../api.js';
 export default function InboxView({ dicts, onAccepted }) {
   const [items, setItems] = useState([]);
   const [missingPoses, setMissingPoses] = useState([]);
+  const [allPoses, setAllPoses] = useState([]);
   const [loading, setLoading] = useState(true);
   const [tierFilter, setTierFilter] = useState('all'); // all | high | mid | low
   const [viewMode, setViewMode] = useState('focus'); // focus | grid
@@ -45,12 +46,14 @@ export default function InboxView({ dicts, onAccepted }) {
   async function loadInbox() {
     setLoading(true);
     try {
-      const [list, missingRes] = await Promise.all([
+      const [list, missingRes, posesRes] = await Promise.all([
         api('/api/inbox?status=待审'),
-        api('/api/missing-queue/summary').catch(() => ({ items: [] }))
+        api('/api/missing-queue/summary').catch(() => ({ items: [] })),
+        api('/api/poses?size=200').catch(() => ({ items: [] }))
       ]);
       setItems(list);
       setMissingPoses(missingRes?.items || []);
+      setAllPoses(posesRes?.items || []);
       const map = {};
       for (const it of list) {
         map[it.id] = {
@@ -229,13 +232,23 @@ export default function InboxView({ dicts, onAccepted }) {
     }
   }
 
+  const missingPoseIds = useMemo(() => new Set(missingPoses.map((mp) => mp.pose_id)), [missingPoses]);
+  const otherPoses = useMemo(
+    () => allPoses.filter((p) => !missingPoseIds.has(p.id)),
+    [allPoses, missingPoseIds]
+  );
+
   async function handleAcceptAsNew(item) {
+    if (!item.source_valid) {
+      setMsg(item.source_invalid_reason || '缺失来源信息，无法直接上架');
+      return;
+    }
     const edit = draftEdits[item.id] || {};
     setBusyId(item.id);
     try {
-      await api(`/api/inbox/${item.id}/accept`, { method: 'POST', body: edit });
+      const res = await api(`/api/inbox/${item.id}/accept`, { method: 'POST', body: edit });
       setItems((prev) => prev.filter((x) => x.id !== item.id));
-      setMsg(`✨ 已另建新动作《${edit.name}》并上架！`);
+      setMsg(`✨ 已直接添加为新动作 ${res?.pose_id || ''}《${edit.name || item.draft?.name || '新动作'}》并上架！`);
       setShowCreateNew(false);
       onAccepted?.();
     } catch (e) {
@@ -245,7 +258,7 @@ export default function InboxView({ dicts, onAccepted }) {
     }
   }
 
-  // 键盘快捷键：←/→ 切换、Enter 换上、R 配错了、Delete 不要
+  // 键盘快捷键：←/→ 切换、Enter 换上（无旧图时直接添加为新动作）、R 配错了、Delete 不要
   useEffect(() => {
     if (viewMode !== 'focus' || !currentItem) return;
     const onKeyDown = (e) => {
@@ -259,9 +272,10 @@ export default function InboxView({ dicts, onAccepted }) {
         setActiveIdx((i) => Math.max(0, i - 1));
       } else if (e.key === 'Enter') {
         const targetId = currentItem.matched_pose_id || manualPosePick[currentItem.id];
-        if (targetId && currentItem.source_valid && !busyId) {
+        if (currentItem.source_valid && !busyId) {
           e.preventDefault();
-          handleSwap(currentItem, targetId);
+          if (targetId) handleSwap(currentItem, targetId);
+          else handleAcceptAsNew(currentItem);
         }
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (!busyId) {
@@ -275,7 +289,7 @@ export default function InboxView({ dicts, onAccepted }) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [viewMode, currentItem, filteredItems.length, manualPosePick, busyId]);
+  }, [viewMode, currentItem, filteredItems.length, manualPosePick, busyId, draftEdits]);
 
   const handleTouchStart = (e) => {
     touchStartX.current = e.touches?.[0]?.clientX ?? null;
@@ -336,7 +350,7 @@ export default function InboxView({ dicts, onAccepted }) {
           <p className="text-xs text-[#7A716A] mt-0.5">
             缺图队列剩 <b>{missingPoses.length}</b> 个动作待补真图 · 快捷键：
             <kbd className="px-1.5 py-0.5 mx-0.5 rounded bg-[#FAF7F2] border border-[#E5DDD2] font-mono">←/→</kbd> 切换 ·
-            <kbd className="px-1.5 py-0.5 mx-0.5 rounded bg-[#FAF7F2] border border-[#E5DDD2] font-mono">Enter</kbd> 换上 ·
+            <kbd className="px-1.5 py-0.5 mx-0.5 rounded bg-[#FAF7F2] border border-[#E5DDD2] font-mono">Enter</kbd> 换上/添加 ·
             <kbd className="px-1.5 py-0.5 mx-0.5 rounded bg-[#FAF7F2] border border-[#E5DDD2] font-mono">Del</kbd> 不要
           </p>
         </div>
@@ -611,19 +625,40 @@ export default function InboxView({ dicts, onAccepted }) {
                         </div>
                       </>
                     ) : (
-                      <div className="space-y-1.5">
-                        <div className="text-xs font-bold text-[#221F1D]">尚未锁定单一动作 · 可从下方选草稿动作换图</div>
+                      <div className="space-y-2">
+                        <div className="text-xs font-bold text-[#221F1D]">
+                          {missingPoses.length > 0
+                            ? '尚未锁定单一动作 · 可选动作换图，或直接添加为新动作'
+                            : '当前暂无缺图草稿动作 · 可直接添加为新动作，或选已有动作追加/替换'}
+                        </div>
                         <select
                           value={manualPosePick[currentItem.id] || ''}
                           onChange={(e) => setManualPosePick((m) => ({ ...m, [currentItem.id]: e.target.value }))}
                           className="w-full min-h-[40px] px-3 rounded-xl bg-white border border-[#E5DDD2] text-xs"
                         >
-                          <option value="">-- 选择缺图队列中的草稿动作 --</option>
-                          {missingPoses.map((mp) => (
-                            <option key={mp.pose_id} value={mp.pose_id}>
-                              [{mp.pose_id}] {mp.name}（{mp.prop_name} · {mp.posture_type}）
-                            </option>
-                          ))}
+                          <option value="">
+                            {missingPoses.length > 0
+                              ? '-- 选择目标草稿/已有动作（留空可直接点下方「添加新动作」）--'
+                              : '-- 缺图队列已空，可选已有动作追加/替换（或直接点「添加新动作」）--'}
+                          </option>
+                          {missingPoses.length > 0 && (
+                            <optgroup label={`缺图草稿动作（${missingPoses.length}）`}>
+                              {missingPoses.map((mp) => (
+                                <option key={mp.pose_id} value={mp.pose_id}>
+                                  [{mp.pose_id}] {mp.name}（{mp.prop_name} · {mp.posture_type}）
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                          {otherPoses.length > 0 && (
+                            <optgroup label={`已有真图动作 · 追加/替换（${otherPoses.length}）`}>
+                              {otherPoses.map((op) => (
+                                <option key={op.id} value={op.id}>
+                                  [{op.id}] {op.name}（{op.prop} · {op.posture_type}）
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
                         </select>
                       </div>
                     )}
@@ -744,39 +779,57 @@ export default function InboxView({ dicts, onAccepted }) {
                 </div>
               </div>
 
-              {/* 三大核心快审按钮（均 >= 48px 触控区） */}
-              <div className="pt-2 border-t border-[#F3EEE6] grid grid-cols-3 gap-2.5">
-                <button
-                  type="button"
-                  disabled={busyId === currentItem.id}
-                  onClick={() => handleReject(currentItem)}
-                  className="min-h-[48px] px-3 rounded-2xl bg-[#FAF7F2] hover:bg-[#FEE2E2] hover:text-[#B91C1C] border border-[#E5DDD2] text-[#5E554E] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
-                >
-                  <Trash2 className="w-4 h-4" /> 不要
-                </button>
+                {/* 核心快审按钮（均 >= 48px 触控区；原无旧图可直接点击「添加新动作」一键上架） */}
+              {(() => {
+                const hasTargetPose = Boolean(currentItem.matched_pose_id || manualPosePick[currentItem.id]);
+                return (
+                  <div className="pt-2 border-t border-[#F3EEE6] grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    <button
+                      type="button"
+                      disabled={busyId === currentItem.id}
+                      onClick={() => handleReject(currentItem)}
+                      className="min-h-[48px] px-3 rounded-2xl bg-[#FAF7F2] hover:bg-[#FEE2E2] hover:text-[#B91C1C] border border-[#E5DDD2] text-[#5E554E] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" /> 不要
+                    </button>
 
-                <button
-                  type="button"
-                  disabled={busyId === currentItem.id || !currentItem.matched_pose_id}
-                  onClick={() => handleUnassign(currentItem)}
-                  className="min-h-[48px] px-3 rounded-2xl bg-[#FFF8E1] hover:bg-[#FFECB3] border border-[#F0D38A] text-[#9A5B13] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-45 transition-colors"
-                >
-                  <Shuffle className="w-4 h-4" /> 配错了
-                </button>
+                    <button
+                      type="button"
+                      disabled={busyId === currentItem.id || !currentItem.matched_pose_id}
+                      onClick={() => handleUnassign(currentItem)}
+                      className="min-h-[48px] px-3 rounded-2xl bg-[#FFF8E1] hover:bg-[#FFECB3] border border-[#F0D38A] text-[#9A5B13] text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-45 transition-colors"
+                    >
+                      <Shuffle className="w-4 h-4" /> 配错了
+                    </button>
 
-                <button
-                  type="button"
-                  disabled={
-                    busyId === currentItem.id ||
-                    !currentItem.source_valid ||
-                    !(currentItem.matched_pose_id || manualPosePick[currentItem.id])
-                  }
-                  onClick={() => handleSwap(currentItem)}
-                  className="min-h-[48px] px-3 rounded-2xl bg-[#E8554D] hover:bg-[#D9463E] text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-45 shadow-xs transition-colors"
-                >
-                  <Check className="w-4 h-4" /> 换上这张
-                </button>
-              </div>
+                    <button
+                      type="button"
+                      disabled={busyId === currentItem.id || !currentItem.source_valid}
+                      onClick={() => handleAcceptAsNew(currentItem)}
+                      className={`min-h-[48px] px-3 rounded-2xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-45 transition-colors ${
+                        !hasTargetPose
+                          ? 'bg-[#E8554D] hover:bg-[#D9463E] text-white shadow-xs'
+                          : 'bg-[#221F1D] hover:bg-[#3A3532] text-white'
+                      }`}
+                    >
+                      <PlusCircle className="w-4 h-4" /> 添加新动作
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={busyId === currentItem.id || !currentItem.source_valid || !hasTargetPose}
+                      onClick={() => handleSwap(currentItem)}
+                      className={`min-h-[48px] px-3 rounded-2xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 disabled:opacity-45 transition-colors ${
+                        hasTargetPose
+                          ? 'bg-[#E8554D] hover:bg-[#D9463E] text-white shadow-xs'
+                          : 'bg-[#FAF7F2] border border-[#E5DDD2] text-[#8A817A]'
+                      }`}
+                    >
+                      <Check className="w-4 h-4" /> 换上这张
+                    </button>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </div>
@@ -813,23 +866,34 @@ export default function InboxView({ dicts, onAccepted }) {
                   >
                     不要
                   </button>
-                  {it.matched_pose_id && (
+                  {it.matched_pose_id ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleUnassign(it)}
+                        className="min-h-[44px] px-3 rounded-xl bg-[#FFF8E1] text-[#9A5B13] font-semibold"
+                      >
+                        配错了
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!it.source_valid || busyId === it.id}
+                        onClick={() => handleSwap(it)}
+                        className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#E8554D] text-white font-semibold disabled:opacity-45"
+                      >
+                        ✅ 换上这张
+                      </button>
+                    </>
+                  ) : (
                     <button
                       type="button"
-                      onClick={() => handleUnassign(it)}
-                      className="min-h-[44px] px-3 rounded-xl bg-[#FFF8E1] text-[#9A5B13] font-semibold"
+                      disabled={!it.source_valid || busyId === it.id}
+                      onClick={() => handleAcceptAsNew(it)}
+                      className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#E8554D] text-white font-semibold disabled:opacity-45"
                     >
-                      配错了
+                      ＋ 直接添加
                     </button>
                   )}
-                  <button
-                    type="button"
-                    disabled={!it.source_valid || !it.matched_pose_id}
-                    onClick={() => handleSwap(it)}
-                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-[#E8554D] text-white font-semibold disabled:opacity-45"
-                  >
-                    ✅ 换上这张
-                  </button>
                 </div>
               </div>
             </div>
