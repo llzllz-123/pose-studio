@@ -1,0 +1,14 @@
+.git
+.gitignore
+.env
+node_modules
+server/node_modules
+web/node_modules
+server/data
+server/seed-images
+web/dist
+tools
+docs
+*.log
+.DS_Store
+动作库表格模板.xlsx

@@ -92,5 +92,31 @@ CLOUD_SYNC_LIMIT=30
 ```
 也可以在网页端 **「库管理 → 缺图清单 & 管线」** 随时点击 **「立即按缺图跑一次云端同步」** 手动触发。
 
+---
+
+## 四、 云端部署（Docker Compose + Caddy 自动 HTTPS）
+
+仓库采用单端口一体化架构（`app` 容器内建托管前端 `web/dist` 与后端 `/api`、`caddy` 容器自动签发 HTTPS 证书反代至 `app:3000`，应用端口不直接暴露到公网，SQLite 与媒体文件持久化在 `pose_data` 卷中）。只需三步即可上线：
+
+1. **准备 `.env` 环境变量**：
+   ```bash
+   cp .env.example .env
+   ```
+   编辑 `.env`，**务必**设置公网强口令（否则服务会按安全策略拒绝启动）：
+   - `HOST=0.0.0.0`
+   - `ADMIN_PASSWORD=你的强管理密码`（禁止保留 `change-me`）
+   - `SITE_PASSWORD=你的全站访问口令`（单用户自用强烈建议开启，保护整站页面与接口）
+   - 按需填入 `GEMINI_API_KEY`（及国内服务器中转 `GEMINI_BASE_URL`）。
+
+2. **修改 `Caddyfile` 域名**：
+   将根目录 `Caddyfile` 中的 `your-domain.example.com` 替换为已解析到本机的真实域名（仅临时用 IP 测试可改为 `:80`）。
+
+3. **一键启动服务**：
+   ```bash
+   docker compose up -d --build
+   ```
+   启动后可通过 `docker compose ps` 与 `curl https://你的域名/api/health` 验证状态；重启或重建容器时，`/app/server/data` 卷中的数据库与图片不会丢失。
+
+
 
 

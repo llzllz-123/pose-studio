@@ -12,6 +12,10 @@ dotenv.config({ path: path.join(PROJECT_ROOT, '.env') });
 dotenv.config({ path: path.join(SERVER_ROOT, '.env') });
 
 const dataDir = path.resolve(SERVER_ROOT, process.env.DATA_DIR || 'data');
+const runtimeEnvPath = path.join(dataDir, 'runtime.env');
+if (fs.existsSync(runtimeEnvPath)) {
+  dotenv.config({ path: runtimeEnvPath, override: true });
+}
 
 export const config = {
   port: Number(process.env.PORT || 3000),
@@ -78,10 +82,11 @@ export function savePipelineConfig(nextCfg) {
   fs.writeFileSync(pipelineConfigFile, JSON.stringify(nextCfg, null, 2) + '\n', 'utf8');
 }
 
-/** 在线更新 .env 中的 GEMINI_API_KEY / GEMINI_BASE_URL / GEMINI_MODEL 并立即热生效 */
+/** 在线更新 GEMINI_API_KEY / GEMINI_BASE_URL / GEMINI_MODEL 并立即热生效（容器内写入持久化数据卷 runtime.env） */
 export function saveGeminiEnv({ apiKey, baseUrl, model }) {
-  const envPath = path.join(PROJECT_ROOT, '.env');
-  let content = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+  const projectEnvPath = path.join(PROJECT_ROOT, '.env');
+  const targetEnvPath = fs.existsSync(projectEnvPath) ? projectEnvPath : runtimeEnvPath;
+  let content = fs.existsSync(targetEnvPath) ? fs.readFileSync(targetEnvPath, 'utf8') : '';
   const upsert = (key, val) => {
     if (val === undefined) return;
     const line = `${key}=${String(val).trim()}`;
@@ -100,7 +105,8 @@ export function saveGeminiEnv({ apiKey, baseUrl, model }) {
     config.gemini.model = String(model).trim();
     upsert('GEMINI_MODEL', config.gemini.model);
   }
-  fs.writeFileSync(envPath, content, 'utf8');
+  fs.mkdirSync(path.dirname(targetEnvPath), { recursive: true });
+  fs.writeFileSync(targetEnvPath, content, 'utf8');
 }
 
 for (const dir of [config.dataDir, config.mediaDir]) {

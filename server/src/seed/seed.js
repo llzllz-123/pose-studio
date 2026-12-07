@@ -34,7 +34,7 @@ import {
 export async function runSeed({
   reset = false,
   ignoreRealImages = process.env.SEED_IGNORE_REAL_IMAGES === '1',
-  exportTemplate = !process.env.DATA_DIR
+  exportTemplate = !process.env.DATA_DIR && process.env.SEED_SKIP_TEMPLATE !== '1'
 } = {}) {
   if (reset) {
     closeDb();
