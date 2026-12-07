@@ -85,12 +85,12 @@ export function matchPoses(input, data, w) {
       }
     }
 
-    // —— 第 2 步：算分 ——
+    // —— 第 2 步：算分（仅置信度 >= confidenceThreshold 的有效场景元素参与算分） ——
     const breakdown = [];
     let total = 0;
     let bestFit = null;
 
-    for (const e of elements) {
+    for (const e of strongElements) {
       const fit = data.fitTable.get(`${p.propName}|${e.name}`);
       if (fit === undefined || fit === 0) continue;
       const weight = data.elementWeights.get(e.name) ?? w.elementWeightDefault;
