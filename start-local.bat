@@ -12,5 +12,6 @@ if not exist "server\data\pose-studio.db" (
   echo 正在初始化种子动作库与双档 WebP 图片...
   call npm.cmd --prefix server run seed
 )
+set HOST=127.0.0.1
 start "" "http://127.0.0.1:3000"
 call npm.cmd --prefix server start

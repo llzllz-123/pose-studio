@@ -19,7 +19,8 @@ const args = Object.fromEntries(
 
 const dir = path.resolve(args.dir || '.');
 const server = (args.server || 'http://127.0.0.1:3000').replace(/\/+$/, '');
-const password = args.password || '';
+const password = args.password || process.env.ADMIN_PASSWORD || '';
+const sitePassword = args['site-password'] || process.env.SITE_PASSWORD || '';
 const channel = args.channel || '爆款';
 const asyncMode = flags.has('--async');
 
@@ -79,9 +80,13 @@ for (let i = 0; i < files.length; i += batchSize) {
   }
   fd.append('metadata', JSON.stringify(metas));
 
+  const headers = {};
+  if (password) headers['x-admin-password'] = password;
+  if (sitePassword) headers['x-site-password'] = sitePassword;
+
   const resp = await fetch(`${server}/api/admin/sync-inbox${asyncMode ? '?async=1' : ''}`, {
     method: 'POST',
-    headers: password ? { 'x-admin-password': password } : {},
+    headers,
     body: fd
   });
   const json = await resp.json();

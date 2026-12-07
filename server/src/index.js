@@ -6,12 +6,94 @@ import { getDb } from './db.js';
 import { apiRouter } from './routes/api.js';
 import { adminRouter } from './routes/admin.js';
 import { startCloudSyncScheduler } from './services/schedulerService.js';
+import {
+  validateStartupSecurity,
+  timingSafeEqualStr,
+  isSiteRequestAuthenticated,
+  setSiteSessionCookie,
+  clearSiteSessionCookie,
+  sanitizeNextPath,
+  renderLoginPage
+} from './security.js';
 
-export function createApp() {
+export function createApp({ configOverride } = {}) {
   getDb(); // 确保 SQLite 建表就绪
   const app = express();
+  const appConfig = configOverride ? { ...config, ...configOverride } : config;
+  app.locals.config = appConfig;
+
+  // 适配 Caddy 等反向代理，正确识别 HTTPS (X-Forwarded-Proto)
+  app.set('trust proxy', 1);
 
   app.use(express.json({ limit: '10mb' }));
+  app.use(express.urlencoded({ extended: false }));
+
+  // —— P0-2：全站访问口令（SITE_PASSWORD）登录与会话接口 ——
+  app.get('/login', (req, res) => {
+    const cfg = req.app.locals.config || config;
+    const nextPath = sanitizeNextPath(req.query.next);
+    if (!cfg.sitePassword || isSiteRequestAuthenticated(req, cfg.sitePassword)) {
+      return res.redirect(302, nextPath);
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('html').send(renderLoginPage({ next: nextPath }));
+  });
+
+  app.get('/api/auth/status', (req, res) => {
+    const cfg = req.app.locals.config || config;
+    res.json({
+      siteProtected: Boolean(cfg.sitePassword),
+      authenticated: isSiteRequestAuthenticated(req, cfg.sitePassword)
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const cfg = req.app.locals.config || config;
+    const nextPath = sanitizeNextPath(req.body?.next || req.query?.next);
+    if (!cfg.sitePassword) {
+      return res.json({ ok: true, next: nextPath });
+    }
+    const given = String(req.body?.password || '');
+    if (!timingSafeEqualStr(given, cfg.sitePassword)) {
+      const wantsJson = req.is('application/json') || String(req.headers.accept || '').includes('application/json');
+      if (wantsJson) {
+        return res.status(401).json({ error: '站点访问口令错误，请重试' });
+      }
+      return res.status(401).type('html').send(renderLoginPage({ error: '站点访问口令错误，请重试', next: nextPath }));
+    }
+    setSiteSessionCookie(req, res, cfg.sitePassword);
+    const wantsJson = req.is('application/json') || String(req.headers.accept || '').includes('application/json');
+    if (wantsJson) {
+      return res.json({ ok: true, next: nextPath });
+    }
+    return res.redirect(302, nextPath);
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    clearSiteSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  // 全站访问门禁：设置 SITE_PASSWORD 后，除 /api/health、/login、/api/auth/* 外全部需先登录
+  app.use((req, res, next) => {
+    const cfg = req.app.locals.config || config;
+    if (!cfg.sitePassword) return next();
+    if (
+      req.path === '/api/health' ||
+      req.path === '/login' ||
+      req.path.startsWith('/api/auth/')
+    ) {
+      return next();
+    }
+    if (isSiteRequestAuthenticated(req, cfg.sitePassword)) return next();
+
+    if (req.path.startsWith('/api/') || req.path.startsWith('/media/')) {
+      return res.status(401).json({ error: '请先输入站点访问口令（SITE_PASSWORD）', loginRequired: true });
+    }
+    const nextPath = sanitizeNextPath(req.originalUrl || '/');
+    const qs = nextPath && nextPath !== '/' ? `?next=${encodeURIComponent(nextPath)}` : '';
+    return res.redirect(302, `/login${qs}`);
+  });
 
   // 静态图片服务（双档 WebP 强缓存，弱网二次打开秒读本地缓存）
   app.use(
@@ -43,9 +125,14 @@ export function createApp() {
 }
 
 if (import.meta.url === `file://${process.argv[1].replace(/\\/g, '/')}` || process.argv[1]?.endsWith('index.js')) {
+  const sec = validateStartupSecurity(config);
+  if (!sec.ok) {
+    console.error(sec.message);
+    process.exit(1);
+  }
   const app = createApp();
   startCloudSyncScheduler();
   app.listen(config.port, config.host, () => {
-    console.log(`✨ 人像拍照动作大全服务已启动 -> http://127.0.0.1:${config.port}`);
+    console.log(`✨ 人像拍照动作大全服务已启动 -> http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${config.port}`);
   });
 }

@@ -3,6 +3,7 @@ import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
 import { config, loadWeights } from '../config.js';
+import { isAdminAuthRequired } from '../security.js';
 import { getDb, tx, parseJson } from '../db.js';
 import { listPoses, getPoseDetail, loadMatchData, getDictionaries, toCard } from '../services/poseRepo.js';
 import { matchPoses } from '../services/matchEngine.js';
@@ -47,7 +48,8 @@ function calcMediaBytes(dir) {
   return total;
 }
 
-apiRouter.get('/health', (_req, res) => {
+apiRouter.get('/health', (req, res) => {
+  const cfg = req.app?.locals?.config || config;
   const db = getDb();
   const poseCount = db
     .prepare(
@@ -74,9 +76,10 @@ apiRouter.get('/health', (_req, res) => {
     illustrationDraftCount,
     inboxPending,
     mediaMB: Math.round((mediaBytes / 1024 / 1024) * 100) / 100,
-    geminiConfigured: Boolean(config.gemini.apiKey),
-    geminiBaseUrl: config.gemini.baseUrl,
-    adminProtected: Boolean(config.adminPassword && config.adminPassword !== 'change-me')
+    geminiConfigured: Boolean(cfg.gemini.apiKey),
+    geminiBaseUrl: cfg.gemini.baseUrl,
+    adminProtected: isAdminAuthRequired(cfg),
+    siteProtected: Boolean(cfg.sitePassword)
   });
 });
 

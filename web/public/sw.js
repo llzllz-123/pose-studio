@@ -24,7 +24,7 @@ self.addEventListener('fetch', (event) => {
         const hit = await cache.match(request);
         if (hit) return hit;
         const resp = await fetch(request);
-        if (resp.ok) cache.put(request, resp.clone());
+        if (resp.ok && !resp.redirected) cache.put(request, resp.clone());
         return resp;
       })
     );
@@ -40,7 +40,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((resp) => {
-          if (resp.ok) {
+          if (resp.ok && !resp.redirected) {
             const copy = resp.clone();
             caches.open(CACHE_SHELL).then((c) => c.put(request, copy));
           }

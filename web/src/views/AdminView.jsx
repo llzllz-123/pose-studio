@@ -158,6 +158,30 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
     onDataMutated?.();
   }
 
+  async function handleDownloadProtected(url, fallbackName) {
+    try {
+      const headers = {};
+      const adminPwd = getAdminPassword();
+      if (adminPwd) headers['x-admin-password'] = adminPwd;
+      const resp = await fetch(url, { headers });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.error || `导出失败 (${resp.status})`);
+      }
+      const blob = await resp.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = fallbackName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(objUrl);
+    } catch (err) {
+      flash(err.message);
+    }
+  }
+
   return (
     <div className="space-y-4 pb-24">
       {/* 顶部运行状态条与后台口令解锁 */}
@@ -220,13 +244,17 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
           <button
             type="button"
             onClick={async () => {
-              await api('/api/admin/gemini-config', {
-                method: 'POST',
-                body: { apiKey: geminiKey || undefined, baseUrl: geminiBaseUrl }
-              });
-              setGeminiKey('');
-              flash('Gemini API 配置已写入 .env 并立即生效！');
-              onDataMutated?.();
+              try {
+                await api('/api/admin/gemini-config', {
+                  method: 'POST',
+                  body: { apiKey: geminiKey || undefined, baseUrl: geminiBaseUrl }
+                });
+                setGeminiKey('');
+                flash('Gemini API 配置已写入 .env 并立即生效！');
+                onDataMutated?.();
+              } catch (err) {
+                flash(err.message);
+              }
             }}
             className="min-h-[38px] px-4 rounded-full bg-[#E8554D] text-white text-xs font-semibold shrink-0"
           >
@@ -797,18 +825,20 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
               严格执行说明书第 11 节版权边界：默认分享导出会自动剔除带「自用标记」的外部参考原图路径与私链，仅保留动作结构、口令与契合表，未来商用替换自有实拍图零返工。
             </p>
             <div className="flex flex-wrap gap-2.5">
-              <a
-                href="/api/admin/export/excel"
+              <button
+                type="button"
+                onClick={() => handleDownloadProtected('/api/admin/export/excel', '动作库导出_已脱敏自用图.xlsx')}
                 className="min-h-[42px] px-4 rounded-full bg-[#221F1D] text-white text-xs font-semibold inline-flex items-center gap-1.5"
               >
                 <Download className="w-3.5 h-3.5" /> 导出脱敏 Excel 四表
-              </a>
-              <a
-                href="/api/admin/export/json"
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDownloadProtected('/api/admin/export/json', 'pose-studio-export.json')}
                 className="min-h-[42px] px-4 rounded-full bg-[#FAF7F2] border border-[#E5DDD2] text-xs font-semibold inline-flex items-center gap-1.5"
               >
                 <Download className="w-3.5 h-3.5" /> 导出脱敏 JSON
-              </a>
+              </button>
             </div>
           </div>
         </div>

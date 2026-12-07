@@ -135,10 +135,18 @@ async function syncGalleryByKeyword(keyword, maxItems = 6) {
     }
   }
 
-  // 2) 免 Key 兜底：Wikimedia Commons 公开人像检索
+  // 2) 免 Key 兜底：Wikimedia Commons 公开人像检索（将长词精简为 2~3 个核心英文词，大幅提升命中率）
   if (added.length < maxItems) {
     try {
-      const apiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(q)}&gsrlimit=${Math.min(12, maxItems * 2)}&prop=imageinfo&iiprop=url|extmetadata&iiurlwidth=1280&format=json`;
+      const stopWords = new Set(['full', 'body', 'or', 'half', 'pose', 'candid', 'motion', 'traditional', 'over', 'shoulder', 'handheld']);
+      const tokens = q
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 3 && !stopWords.has(w));
+      const shortWords = [...new Set(['portrait', ...tokens])].slice(0, 3);
+      const shortQuery = shortWords.join(' ');
+
+      const apiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(shortQuery + ' filetype:bitmap')}&gsrlimit=${Math.min(15, maxItems * 3)}&prop=imageinfo&iiprop=url|extmetadata&iiurlwidth=1280&format=json`;
       const resp = await fetch(apiUrl, {
         headers: { 'User-Agent': 'PoseStudioPersonal/2.2 (https://localhost)' },
         signal: AbortSignal.timeout(10000)
@@ -160,7 +168,7 @@ async function syncGalleryByKeyword(keyword, maxItems = 6) {
               source_platform: 'Wikimedia Commons',
               raw_image_url: imgUrl,
               source_url: info?.descriptionurl || imgUrl,
-              title: String(page.title || q).replace(/^File:/i, '').slice(0, 36),
+              title: String(page.title || shortQuery).replace(/^File:/i, '').slice(0, 36),
               metrics: { likes: 0, collects: 0 }
             });
             if (!res.skipped) added.push(res);

@@ -15,12 +15,14 @@ const dataDir = path.resolve(SERVER_ROOT, process.env.DATA_DIR || 'data');
 
 export const config = {
   port: Number(process.env.PORT || 3000),
-  host: process.env.HOST || '0.0.0.0',
+  host: (process.env.HOST || '127.0.0.1').trim(),
+  localDebug: process.env.LOCAL_DEBUG === '1' || process.env.LOCAL_DEBUG === 'true',
   dataDir,
   dbFile: path.join(dataDir, 'pose-studio.db'),
   mediaDir: path.join(dataDir, 'media'),
   webDist: path.resolve(PROJECT_ROOT, 'web', 'dist'),
-  adminPassword: process.env.ADMIN_PASSWORD || 'change-me',
+  adminPassword: (process.env.ADMIN_PASSWORD ?? 'change-me').trim(),
+  sitePassword: (process.env.SITE_PASSWORD || '').trim(),
   gemini: {
     apiKey: process.env.GEMINI_API_KEY || '',
     model: process.env.GEMINI_MODEL || 'gemini-3.8-flash',

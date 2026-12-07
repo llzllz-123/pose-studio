@@ -20,6 +20,9 @@ export async function api(path, options = {}) {
   const resp = await fetch(path, { ...options, headers });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
+    if (resp.status === 401 && data.loginRequired && typeof window !== 'undefined' && window.location.pathname !== '/login') {
+      window.location.href = `/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+    }
     const err = new Error(data.error || `请求失败 (${resp.status})`);
     err.status = resp.status;
     throw err;

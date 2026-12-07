@@ -1,6 +1,7 @@
 import express from 'express';
 import multer from 'multer';
 import { config, loadWeights, saveWeights, saveGeminiEnv, loadPipelineConfig, savePipelineConfig } from '../config.js';
+import { isAdminAuthRequired, isWeakAdminPassword, timingSafeEqualStr } from '../security.js';
 import { getDb, tx } from '../db.js';
 import { listPoses, getPoseDetail } from '../services/poseRepo.js';
 import { processImage, removeMedia } from '../services/imageService.js';
@@ -21,12 +22,15 @@ import {
 export const adminRouter = express.Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
 
-/** 单用户简单口令校验：若 .env 设置了自定义 ADMIN_PASSWORD，则要求请求头带 x-admin-password */
+/** 单用户后台口令校验（P0-2）：公网模式强制校验；本地 127.0.0.1 仅在配置非默认强口令时校验 */
 adminRouter.use((req, res, next) => {
-  const required = config.adminPassword && config.adminPassword !== 'change-me';
-  if (!required) return next();
-  const given = req.headers['x-admin-password'] || req.query.admin_key;
-  if (given !== config.adminPassword) {
+  const cfg = req.app?.locals?.config || config;
+  if (!isAdminAuthRequired(cfg)) return next();
+  if (isWeakAdminPassword(cfg.adminPassword)) {
+    return res.status(401).json({ error: '公网模式下未配置安全的 ADMIN_PASSWORD，后台接口已锁定' });
+  }
+  const given = String(req.headers['x-admin-password'] || req.query.admin_key || '');
+  if (!given || !timingSafeEqualStr(given, cfg.adminPassword)) {
     return res.status(401).json({ error: '需要输入正确的后台管理口令（ADMIN_PASSWORD）' });
   }
   next();
