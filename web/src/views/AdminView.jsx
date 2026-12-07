@@ -367,7 +367,7 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
                 {[
                   ['', '全部状态'],
                   ['可用', '仅看可用'],
-                  ['草稿', '仅看无图草稿'],
+                  ['草稿', '仅看草稿（缺真图）'],
                   ['停用', '已停用']
                 ].map(([st, lbl]) => (
                   <button
@@ -403,12 +403,19 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
                         <div className="flex items-center gap-2">
                           <span className="font-mono text-[#7A716A]">{p.id}</span>
                           {p.cover?.thumb ? (
-                            <img
-                              src={p.cover.thumb}
-                              alt={p.name}
-                              onClick={() => onOpenPose(p.id)}
-                              className="w-9 h-12 rounded-md object-cover cursor-pointer"
-                            />
+                            <div className="relative shrink-0">
+                              <img
+                                src={p.cover.thumb}
+                                alt={p.name}
+                                onClick={() => onOpenPose(p.id)}
+                                className="w-9 h-12 rounded-md object-cover cursor-pointer"
+                              />
+                              {(p.cover.image_kind === 'illustration' || p.cover.placeholder === 1 || p.has_illustration_only) && (
+                                <span className="absolute -bottom-1 -right-1 px-1 py-0.2 rounded bg-[#FFF8E1] border border-[#E5B85C] text-[#9A5B13] text-[9px] font-bold">
+                                  插画
+                                </span>
+                              )}
+                            </div>
                           ) : (
                             <span className="px-2 py-1 rounded bg-[#FFF3CD] text-[#856404] text-[10px]">缺参考图</span>
                           )}
@@ -427,17 +434,24 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
                       </td>
                       <td className="p-3 max-w-xs truncate text-[#5E554E]">{p.model_directive}</td>
                       <td className="p-3">
-                        <span
-                          className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
-                            p.status === '可用'
-                              ? 'bg-[#E8F5E9] text-[#2E7D32]'
-                              : p.status === '草稿'
-                                ? 'bg-[#FFF8E1] text-[#B26A00]'
-                                : 'bg-[#F3F4F6] text-[#6B7280]'
-                          }`}
-                        >
-                          {p.status}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span
+                            className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                              p.status === '可用'
+                                ? 'bg-[#E8F5E9] text-[#2E7D32]'
+                                : p.status === '草稿'
+                                  ? 'bg-[#FFF8E1] text-[#B26A00]'
+                                  : 'bg-[#F3F4F6] text-[#6B7280]'
+                            }`}
+                          >
+                            {p.status}
+                          </span>
+                          {(p.cover?.image_kind === 'illustration' || p.cover?.placeholder === 1 || p.has_illustration_only) && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#FFF8E1] text-[#9A5B13] border border-[#E5B85C]">
+                              示意插画 · 待替换真图
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="p-3">
                         <div className="flex items-center gap-2">
@@ -757,7 +771,7 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
           <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-5 space-y-3">
             <h3 className="font-editorial font-bold text-base">📥 导入四表 Excel（兼容《动作库表格模板.xlsx》）</h3>
             <p className="text-xs text-[#6E655E] leading-relaxed">
-              一次读取「动作主表 / 道具字典 / 场景元素字典 / 道具×场景契合表」四张工作表。按规范，无参考图的新动作默认存为草稿；也可勾选自动生成示意占位图立即测试匹配。
+              一次读取「动作主表 / 道具字典 / 场景元素字典 / 道具×场景契合表」四张工作表。按规范，无真实参考图的新动作一律存为「草稿」；可勾选自动生成示意插画作占位（仍保持草稿，替换真图后转可用）。
             </p>
             <label className="flex items-center gap-2 text-xs text-[#4A433D]">
               <input
@@ -765,7 +779,7 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
                 checked={generatePhOnImport}
                 onChange={(e) => setGeneratePhOnImport(e.target.checked)}
               />
-              对表格中尚无本地图片的新动作自动生成示意占位图并设为「可用」
+              对表格中尚无本地图片的新动作自动生成示意插画占位（保持「草稿」状态，待替换真图）
             </label>
             <input ref={excelInputRef} type="file" accept=".xlsx" onChange={handleExcelImport} className="hidden" />
             <button

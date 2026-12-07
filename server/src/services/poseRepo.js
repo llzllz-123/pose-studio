@@ -13,6 +13,7 @@ SELECT p.*, pr.name AS prop_name,
    ORDER BY CASE WHEN ${REAL_IMAGE_COND} THEN 0 ELSE 1 END, i.sort_order, i.id LIMIT 1) AS cover_json,
   (SELECT COUNT(*) FROM pose_images i WHERE i.pose_id = p.id) AS image_count,
   EXISTS(SELECT 1 FROM pose_images i WHERE i.pose_id = p.id AND ${REAL_IMAGE_COND}) AS has_real_image,
+  (SELECT COUNT(*) FROM pose_images i WHERE i.pose_id = p.id AND (i.image_kind = 'illustration' OR i.is_placeholder = 1)) AS illustration_image_count,
   EXISTS(SELECT 1 FROM favorites f WHERE f.pose_id = p.id) AS is_fav
 FROM poses p JOIN props pr ON pr.id = p.main_prop_id
 `;
@@ -55,6 +56,7 @@ export function toCard(row, scenes) {
     cover,
     image_count: row.image_count,
     has_real_image: !!row.has_real_image,
+    has_illustration_only: !row.has_real_image && (row.illustration_image_count ?? 0) > 0,
     is_fav: !!row.is_fav
   };
 }

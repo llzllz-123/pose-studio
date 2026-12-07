@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import request from 'node:http';
 import { createApp } from '../src/index.js';
-import { loadWeights } from '../src/config.js';
+import { loadWeights, SERVER_ROOT } from '../src/config.js';
 import { loadMatchData, getPoseDetail } from '../src/services/poseRepo.js';
 import { matchPoses } from '../src/services/matchEngine.js';
 import { exportWorkbookBuffer, importWorkbookBuffer, exportFullJson } from '../src/services/excelService.js';
@@ -192,5 +196,47 @@ test('验收标准 8：HTTP 接口闭环 & 反馈归因调分建议', async () =
     assert.ok(awards.json.total >= 10);
   } finally {
     srv.close();
+  }
+});
+
+test('P0-1 验收：全新 seed:reset 无真图时仅生成示意插画草稿，绝不进入匹配推荐且后台带待替换标记', () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'pose-p0-1-'));
+  try {
+    execFileSync(process.execPath, [path.join(SERVER_ROOT, 'src', 'seed', 'seed.js'), '--reset'], {
+      cwd: SERVER_ROOT,
+      env: { ...process.env, DATA_DIR: tmpData, SEED_IGNORE_REAL_IMAGES: '1' },
+      stdio: 'pipe'
+    });
+
+    const probeCode = `
+      import { loadMatchData, listPoses } from './src/services/poseRepo.js';
+      import { matchPoses } from './src/services/matchEngine.js';
+      import { loadWeights } from './src/config.js';
+      const data = loadMatchData();
+      const matched = matchPoses({ propNames: ['伞', '剑', '花'], elements: [{ name: '古墙', confidence: 0.9 }] }, data, loadWeights());
+      const publicCatalog = listPoses({ size: 100 });
+      const adminDrafts = listPoses({ includeAll: true, status: '草稿', size: 100 });
+      const illuCount = adminDrafts.items.filter((x) => x.cover?.image_kind === 'illustration' && x.has_real_image === false).length;
+      console.log(JSON.stringify({
+        matchPool: data.poses.length,
+        matchResults: matched.results.length,
+        publicTotal: publicCatalog.total,
+        draftTotal: adminDrafts.total,
+        illuCount
+      }));
+    `;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', probeCode], {
+      cwd: SERVER_ROOT,
+      env: { ...process.env, DATA_DIR: tmpData },
+      encoding: 'utf8'
+    }).trim();
+    const summary = JSON.parse(out.split(/\r?\n/).pop());
+    assert.equal(summary.matchPool, 0, '只有插画的种子动作不得进入匹配候选池');
+    assert.equal(summary.matchResults, 0, '匹配接口推荐结果中不得出现只有插画的动作');
+    assert.equal(summary.publicTotal, 0, '前台动作大全不得展示只有插画的草稿动作');
+    assert.equal(summary.illuCount, 26, '26 条种子插画动作应全部标为 image_kind=illustration 且为草稿');
+    assert.equal(summary.draftTotal, 27, '26 条插画草稿 + 1 条无图草稿 P027');
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });

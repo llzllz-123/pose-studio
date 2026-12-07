@@ -31,7 +31,11 @@ import {
   SEED_INBOX
 } from './seedData.js';
 
-export async function runSeed({ reset = false } = {}) {
+export async function runSeed({
+  reset = false,
+  ignoreRealImages = process.env.SEED_IGNORE_REAL_IMAGES === '1',
+  exportTemplate = !process.env.DATA_DIR
+} = {}) {
   if (reset) {
     closeDb();
     try {
@@ -94,14 +98,24 @@ export async function runSeed({ reset = false } = {}) {
   const propMap = new Map(db.prepare('SELECT name, id FROM props').all().map((r) => [r.name, r.id]));
   const sceneMap = new Map(db.prepare('SELECT name, id FROM scene_elements').all().map((r) => [r.name, r.id]));
 
-  // 2. 生成双档 WebP（优先使用本地真实示例图 seed-images/{id}.jpg）并写入 24 条正式可用动作 + 1 条无图草稿动作
+  // 2. 生成双档 WebP（仅当本地存在真实示例图 seed-images/{id}.jpg 时标 image_kind='real' 且状态为「可用」；
+  //    仅有 SVG 示意插画时标 image_kind='illustration'、is_placeholder=1，入库状态一律为「草稿」，不得冒充真图进推荐）
+  let realPoseCount = 0;
+  let illustrationDraftCount = 0;
   for (const p of SEED_POSES) {
-    const real = loadRealSeedImage(p.id);
-    const inputBuf = real ? real.buffer : Buffer.from(renderSeedPoseSvg(p));
+    const real = ignoreRealImages ? null : loadRealSeedImage(p.id);
+    const isReal = Boolean(real);
+    const inputBuf = isReal ? real.buffer : Buffer.from(renderSeedPoseSvg(p));
     const img = await processImage(inputBuf, { sub: 'poses', prefix: p.id.toLowerCase() });
-    const imgPlatform = real?.meta?.platform || p.source_platform;
-    const imgSourceUrl = real?.meta?.source_url || (p.source_channel === '原创' ? '' : `https://example.local/ref/${p.id.toLowerCase()}`);
-    const imgAuthor = real?.meta?.author || p.author;
+    const imgPlatform = real?.meta?.platform || (isReal ? p.source_platform : '示意插画（待替换真图）');
+    const imgSourceUrl = real?.meta?.source_url || (p.source_channel === '原创' || !isReal ? '' : `https://example.local/ref/${p.id.toLowerCase()}`);
+    const imgAuthor = real?.meta?.author || (isReal ? p.author : 'Pose Studio 占位示意');
+    const imageKind = isReal ? 'real' : 'illustration';
+    const isPlaceholder = isReal ? 0 : 1;
+    const poseStatus = isReal ? '可用' : '草稿';
+    const imageType = isReal ? '原参考图' : '示意插画';
+    if (isReal) realPoseCount++;
+    else illustrationDraftCount++;
 
     tx((d) => {
       d.prepare(
@@ -111,7 +125,7 @@ export async function runSeed({ reset = false } = {}) {
           hand_detail, leg_detail, model_directive, adaptation_note,
           camera_setup, focal_length, shot_type, fit_styles, fit_outfits,
           variant_tip, variant_pose_id, difficulty, motion_type, personal_rating, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '可用')`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         p.id,
         p.name,
@@ -137,7 +151,8 @@ export async function runSeed({ reset = false } = {}) {
         p.variant_pose_id || null,
         p.difficulty,
         p.motion_type,
-        p.personal_rating
+        p.personal_rating,
+        poseStatus
       );
 
       for (const sName of p.fit_scenes || []) {
@@ -152,15 +167,17 @@ export async function runSeed({ reset = false } = {}) {
       const imgDate = real?.meta?.date || '2025-11-02';
       d.prepare(
         `INSERT INTO pose_images (
-          pose_id, thumb_path, large_path, width, height, image_type, dimension_type,
-          source_platform, source_url, author, likes, collects, collected_at, is_self_use_only, is_placeholder, phash, sort_order
-        ) VALUES (?, ?, ?, ?, ?, '原参考图', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0)`
+          pose_id, thumb_path, large_path, width, height, image_type, image_kind, dimension_type,
+          source_platform, source_url, author, likes, collects, collected_at, is_self_use_only, is_placeholder, phash, phash_flip, sort_order
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         p.id,
         img.thumb_path,
         img.large_path,
         img.width,
         img.height,
+        imageType,
+        imageKind,
         p.dimension_type,
         imgPlatform,
         imgSourceUrl,
@@ -168,8 +185,11 @@ export async function runSeed({ reset = false } = {}) {
         p.likes,
         p.collects,
         imgDate,
-        p.source_channel === '原创' ? 0 : 1,
-        img.phash
+        p.source_channel === '原创' || !isReal ? 0 : 1,
+        isPlaceholder,
+        img.phash,
+        img.phash_flip || '',
+        isReal ? 0 : 999
       );
     });
 
@@ -181,9 +201,9 @@ export async function runSeed({ reset = false } = {}) {
       const exImg = await processImage(fs.readFileSync(extraPath), { sub: 'poses', prefix: `${p.id.toLowerCase()}_e${eIdx + 1}` });
       db.prepare(
         `INSERT INTO pose_images (
-          pose_id, thumb_path, large_path, width, height, image_type, dimension_type,
-          source_platform, source_url, author, likes, collects, collected_at, is_self_use_only, is_placeholder, phash, sort_order
-        ) VALUES (?, ?, ?, ?, ?, '多图连拍变体', ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)`
+          pose_id, thumb_path, large_path, width, height, image_type, image_kind, dimension_type,
+          source_platform, source_url, author, likes, collects, collected_at, is_self_use_only, is_placeholder, phash, phash_flip, sort_order
+        ) VALUES (?, ?, ?, ?, ?, '多图连拍变体', 'real', ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)`
       ).run(
         p.id,
         exImg.thumb_path,
@@ -198,6 +218,7 @@ export async function runSeed({ reset = false } = {}) {
         p.collects,
         real?.meta?.date || '2025-11-02',
         exImg.phash,
+        exImg.phash_flip || '',
         eIdx + 1
       );
     }
@@ -233,7 +254,7 @@ export async function runSeed({ reset = false } = {}) {
   for (let i = 0; i < SEED_INBOX.length; i++) {
     const ib = SEED_INBOX[i];
     const inbKey = `INB${i + 1}`;
-    const realInb = loadRealSeedImage(inbKey);
+    const realInb = ignoreRealImages ? null : loadRealSeedImage(inbKey);
     const inbBuf = realInb
       ? realInb.buffer
       : Buffer.from(
@@ -292,12 +313,17 @@ export async function runSeed({ reset = false } = {}) {
   }
 
   // 3. 在项目根目录生成配套四表文件《动作库表格模板.xlsx》
-  const xlsxBuf = await exportWorkbookBuffer({ excludeSelfUse: false });
-  const templatePath = path.join(PROJECT_ROOT, '动作库表格模板.xlsx');
-  fs.writeFileSync(templatePath, xlsxBuf);
+  if (exportTemplate) {
+    const xlsxBuf = await exportWorkbookBuffer({ excludeSelfUse: false });
+    const templatePath = path.join(PROJECT_ROOT, '动作库表格模板.xlsx');
+    fs.writeFileSync(templatePath, xlsxBuf);
+    console.log(`📊 已同步生成四表 Excel 模板 -> ${templatePath}`);
+  }
 
-  console.log(`✅ 种子数据初始化完成：${SEED_POSES.length} 条 2024-2026 真实可用动作 + 1 条草稿 + ${SEED_PROPS.length} 道具 + ${SEED_SCENES.length} 场景元素 + ${SEED_FIT_SCORES.length} 条契合分 + ${SEED_INBOX.length} 条待审新图`);
-  console.log(`📊 已同步生成四表 Excel 模板 -> ${templatePath}`);
+  console.log(
+    `✅ 种子数据初始化完成：${realPoseCount} 条真图可用动作 + ${illustrationDraftCount} 条插画草稿（待替换真图） + 1 条无图草稿 + ${SEED_PROPS.length} 道具 + ${SEED_SCENES.length} 场景元素 + ${SEED_FIT_SCORES.length} 条契合分 + ${SEED_INBOX.length} 条待审新图`
+  );
+  return { realPoseCount, illustrationDraftCount, noImageDraftCount: 1 };
 }
 
 if (process.argv[1]?.endsWith('seed.js')) {

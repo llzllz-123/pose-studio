@@ -67,11 +67,18 @@ export default function PoseDetailModal({ poseId, inShootList, activeSceneElemen
                 <div className="text-white/70 text-sm">无参考大图</div>
               )}
 
-              {curImg.dimension_type === '二次元' && (
-                <span className="absolute top-4 left-4 px-3 py-1 rounded-full text-xs font-semibold bg-white/92 text-[#5B4FCF]">
-                  ✨ 二次元构图参考 · 请按下方真人口令执行
-                </span>
-              )}
+              <div className="absolute top-4 left-4 flex flex-col items-start gap-1.5">
+                {curImg.dimension_type === '二次元' && (
+                  <span className="px-3 py-1 rounded-full text-xs font-semibold bg-white/92 text-[#5B4FCF]">
+                    ✨ 二次元构图参考 · 请按下方真人口令执行
+                  </span>
+                )}
+                {(curImg.image_kind === 'illustration' || curImg.is_placeholder === 1) && (
+                  <span className="px-3 py-1 rounded-full text-xs font-semibold bg-[#FFF8E1]/95 text-[#9A5B13] border border-[#E5B85C] shadow-xs">
+                    🎨 示意插画 · 待替换真图
+                  </span>
+                )}
+              </div>
 
               {images.length > 1 && (
                 <>
@@ -119,6 +126,11 @@ export default function PoseDetailModal({ poseId, inShootList, activeSceneElemen
                   <span className="px-2.5 py-0.5 rounded-full bg-[#F4F2FF] text-[#5B4FCF] font-medium">
                     #{detail.work_title || '角色灵感'}
                     {detail.character_name ? ` · ${detail.character_name}` : ''}
+                  </span>
+                )}
+                {(curImg.image_kind === 'illustration' || curImg.is_placeholder === 1) && (
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#FFF8E1] border border-[#E5B85C] text-[#9A5B13] font-semibold">
+                    示意插画 · 待替换真图
                   </span>
                 )}
               </div>

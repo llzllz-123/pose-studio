@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS pose_images (
   collected_at TEXT DEFAULT '',
   is_self_use_only INTEGER NOT NULL DEFAULT 1,
   is_placeholder INTEGER NOT NULL DEFAULT 0,
+  image_kind TEXT NOT NULL DEFAULT 'real' CHECK (image_kind IN ('real','illustration')),
   phash TEXT DEFAULT '',
   sort_order INTEGER NOT NULL DEFAULT 0
 );

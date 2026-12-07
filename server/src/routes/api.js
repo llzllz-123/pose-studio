@@ -49,14 +49,29 @@ function calcMediaBytes(dir) {
 
 apiRouter.get('/health', (_req, res) => {
   const db = getDb();
-  const poseCount = db.prepare(`SELECT COUNT(*) AS n FROM poses WHERE status = '可用'`).get().n;
+  const poseCount = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM poses p
+       WHERE p.status = '可用'
+         AND EXISTS(SELECT 1 FROM pose_images i WHERE i.pose_id = p.id AND i.image_kind = 'real' AND i.is_placeholder = 0)`
+    )
+    .get().n;
   const draftCount = db.prepare(`SELECT COUNT(*) AS n FROM poses WHERE status = '草稿'`).get().n;
+  const illustrationDraftCount = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM poses p
+       WHERE p.status = '草稿'
+         AND NOT EXISTS(SELECT 1 FROM pose_images i WHERE i.pose_id = p.id AND i.image_kind = 'real' AND i.is_placeholder = 0)
+         AND EXISTS(SELECT 1 FROM pose_images i WHERE i.pose_id = p.id AND (i.image_kind = 'illustration' OR i.is_placeholder = 1))`
+    )
+    .get().n;
   const inboxPending = db.prepare(`SELECT COUNT(*) AS n FROM discovery_inbox WHERE review_status = '待审'`).get().n;
   const mediaBytes = calcMediaBytes(config.mediaDir);
   res.json({
     ok: true,
     poseCount,
     draftCount,
+    illustrationDraftCount,
     inboxPending,
     mediaMB: Math.round((mediaBytes / 1024 / 1024) * 100) / 100,
     geminiConfigured: Boolean(config.gemini.apiKey),

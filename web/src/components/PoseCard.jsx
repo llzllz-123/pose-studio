@@ -45,20 +45,24 @@ export default function PoseCard({ pose, matchPercent, inShootList, onOpen, onLi
           {badgeText}
         </span>
 
-        {/* 右上角：匹配度徽章 或 示意插画/二次元参考标识 */}
-        {matchPercent ? (
-          <span className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-[#E8554D] text-white shadow-xs">
-            {matchPercent}% 契合
-          </span>
-        ) : (cover.image_kind === 'illustration' || cover.placeholder === 1) ? (
-          <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#FFF8E1]/95 text-[#B26A00] border border-[#F0C36D]/50">
-            示意插画
-          </span>
-        ) : cover.dimension === '二次元' ? (
-          <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full text-[10px] font-medium bg-white/90 text-[#5B4FCF] border border-[#5B4FCF]/20">
-            二次元参考
-          </span>
-        ) : null}
+        {/* 右上角：匹配度徽章、二次元参考标识（保持独立不混淆）、以及草稿插画待替换角标 */}
+        <div className="absolute top-2.5 right-2.5 flex flex-col items-end gap-1">
+          {matchPercent !== undefined && matchPercent !== null ? (
+            <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-[#E8554D] text-white shadow-xs">
+              {matchPercent}% 契合
+            </span>
+          ) : cover.dimension === '二次元' ? (
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-white/90 text-[#5B4FCF] border border-[#5B4FCF]/20">
+              二次元参考
+            </span>
+          ) : null}
+
+          {(cover.image_kind === 'illustration' || cover.placeholder === 1) && (
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#FFF8E1]/95 text-[#9A5B13] border border-[#E5B85C] shadow-2xs">
+              示意插画 · 待替换真图
+            </span>
+          )}
+        </div>
 
         {/* 左下角道具与景别微胶囊 */}
         <div className="absolute bottom-2 left-2.5 flex items-center gap-1.5">

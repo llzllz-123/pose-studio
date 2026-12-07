@@ -39,6 +39,16 @@ export function buildReason(pose, hits, bestFit) {
   return s;
 }
 
+function hasRealImage(p) {
+  if (Array.isArray(p.images)) {
+    return p.images.some((im) => (im.image_kind ?? (im.is_placeholder ? 'illustration' : 'real')) === 'real' && !im.is_placeholder);
+  }
+  if (p.image_kind !== undefined) {
+    return p.image_kind === 'real' && p.hasImage !== false;
+  }
+  return Boolean(p.hasImage);
+}
+
 /**
  * @param {object} input { propNames:[], elements:[{name, confidence}], people:{experience, outfit, style},
  *                         sourcePref:'all'|'real'|'anime', light, depth }
@@ -57,8 +67,8 @@ export function matchPoses(input, data, w) {
   const scored = [];
 
   for (const p of data.poses) {
-    // —— 第 1 步：硬筛 ——
-    if (p.status !== '可用' || !p.hasImage) continue;
+    // —— 第 1 步：硬筛（P0-1 口径：只认 image_kind='real' 真图） ——
+    if (p.status !== '可用' || !hasRealImage(p)) continue;
     if (!propSet.has(p.propName)) continue;
     if (sourcePref === 'real' && p.dimension === '二次元') continue;
 
