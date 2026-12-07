@@ -8,7 +8,7 @@ import request from 'node:http';
 import { createApp } from '../src/index.js';
 import { loadWeights, SERVER_ROOT } from '../src/config.js';
 import { loadMatchData, getPoseDetail } from '../src/services/poseRepo.js';
-import { matchPoses } from '../src/services/matchEngine.js';
+import { matchPoses, toPercent } from '../src/services/matchEngine.js';
 import { exportWorkbookBuffer, importWorkbookBuffer, exportFullJson } from '../src/services/excelService.js';
 import { recordFeedback, getFitAdjustmentSuggestions } from '../src/services/feedbackService.js';
 import { getDb } from '../src/db.js';
@@ -239,4 +239,53 @@ test('P0-1 验收：全新 seed:reset 无真图时仅生成示意插画草稿，
   } finally {
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
+});
+
+test('P1-3 验收：低契合场景取消 60% 保底，低分被 minPercentToShow 过滤或展示低于 60% 的真实百分比', () => {
+  const weights = loadWeights();
+  assert.equal(weights.percent.min, 0, 'percent.min 应为 0，取消 60% 保底');
+  assert.ok(weights.minPercentToShow >= 30 && weights.minPercentToShow <= 50, '应配置合理的 minPercentToShow 阈值');
+  assert.equal(toPercent(0, weights), 0);
+  assert.ok(toPercent(2, weights) < 30, '低原始分映射结果应诚实低于 30%');
+
+  const data = loadMatchData();
+  // 构造低契合场景：仅选「花」，场景为「废墟」(花×废墟=1，空手×废墟=0)
+  const lowFitRes = matchPoses(
+    {
+      propNames: ['花'],
+      elements: [{ name: '废墟', confidence: 0.9 }],
+      people: { experience: 'pro' }
+    },
+    data,
+    weights
+  );
+  // 对比高契合场景，低契合场景返回数量应明显更少（大部分被 minPercentToShow 过滤）
+  const highFitRes = matchPoses(
+    {
+      propNames: ['伞'],
+      elements: [
+        { name: '古墙', confidence: 0.9 },
+        { name: '台阶', confidence: 0.85 }
+      ],
+      people: { experience: 'pro', outfit: '汉服', style: '古风' }
+    },
+    data,
+    weights
+  );
+  assert.ok(lowFitRes.results.length < highFitRes.results.length, '低契合场景返回条数应明显少于高契合场景');
+  assert.ok(lowFitRes.excluded.some((e) => e.why.includes('低于展示阈值')), '低于阈值的动作应在 excluded 中透明记录');
+  for (const r of lowFitRes.results) {
+    assert.ok(r.match_percent >= weights.minPercentToShow, '进入列表的动作均应不低于 minPercentToShow');
+  }
+  // 确认存在真实低于 60% 的百分比（不再清一色 60% 起步）
+  const relaxedRes = matchPoses(
+    {
+      propNames: ['花'],
+      elements: [{ name: '废墟', confidence: 0.9 }],
+      people: { experience: 'pro' }
+    },
+    data,
+    { ...weights, minPercentToShow: 0 }
+  );
+  assert.ok(relaxedRes.results.some((r) => r.match_percent < 60), '低契合动作应显示低于 60% 的真实百分比');
 });

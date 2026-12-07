@@ -19,9 +19,9 @@ function focalMm(focal) {
 }
 
 export function toPercent(raw, w) {
-  const { min, max, scale } = w.percent;
-  const x = Math.max(0, raw);
-  return Math.round(min + (max - min) * (1 - Math.exp(-x / scale)));
+  const { min = 0, max = 99, scale = 8 } = w.percent || {};
+  if (raw <= 0) return min;
+  return Math.min(max, Math.max(min, Math.round(min + (max - min) * (1 - Math.exp(-raw / scale)))));
 }
 
 function describeFit(score) {
@@ -147,10 +147,21 @@ export function matchPoses(input, data, w) {
     }
 
     const raw = r2(total);
+    const matchPercent = toPercent(raw, w);
+    const minPercent = Number(w.minPercentToShow ?? 0);
+    if (strongElements.length > 0 && minPercent > 0 && matchPercent < minPercent) {
+      excluded.push({
+        id: p.id,
+        name: p.name,
+        why: `契合度 ${matchPercent}% 低于展示阈值 ${minPercent}%`
+      });
+      continue;
+    }
+
     scored.push({
       pose: p,
       raw_score: raw,
-      match_percent: toPercent(raw, w),
+      match_percent: matchPercent,
       hits,
       reason: buildReason(p, hits, bestFit),
       breakdown

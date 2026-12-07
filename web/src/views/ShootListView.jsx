@@ -172,7 +172,7 @@ export default function ShootListView({ session, onSessionUpdated, onOpenPose, o
                       <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="text-[#7A716A]">
                           {p.prop} · {p.focal_length} · {p.shot_type}
-                          {it.match_percent ? ` · ${it.match_percent}% 契合` : ''}
+                          {it.match_percent !== null && it.match_percent !== undefined ? ` · ${it.match_percent}% 契合` : ''}
                         </span>
 
                         {/* 拍完随手点一下反馈 */}

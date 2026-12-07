@@ -487,6 +487,14 @@ export default function MatchView({
 
         {/* 纵向白色圆角结果卡片列表（说明书 13.3：缩略图 + 动作名 + 珊瑚红匹配度徽章） */}
         <div className="space-y-3">
+          {!matching && matchResp.items.length === 0 && (
+            <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-8 text-center space-y-2">
+              <div className="font-editorial text-base font-bold text-[#221F1D]">当前道具与场景暂无高契合推荐动作</div>
+              <p className="text-xs text-[#7A716A]">
+                低于展示阈值的低契合动作已被过滤（不再强行凑数）。你可以增选携带道具、调整现场元素，或展开下方查看被过滤原因。
+              </p>
+            </div>
+          )}
           {matchResp.items.map((item, idx) => {
             const p = item.pose;
             if (!p) return null;
