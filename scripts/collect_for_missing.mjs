@@ -46,6 +46,7 @@ const password = args.password || process.env.ADMIN_PASSWORD || envFile.ADMIN_PA
 const platform = (args.platform || 'xhs').toLowerCase(); // xhs | dy
 const limit = Math.min(30, Math.max(1, Number(args.limit || 8)));
 const maxPerKeyword = Math.min(9, Math.max(1, Number(args['max-per-keyword'] || 9)));
+const minLikes = Math.max(0, Number(args['min-likes'] ?? 1000));
 const delaySec = Math.max(5, Number(args['delay-sec'] || 10));
 const keywordsFile = args['keywords-file'] ? path.resolve(args['keywords-file']) : '';
 const dryRun = flags.has('--dry-run');
@@ -183,17 +184,24 @@ function collectImagesFromCrawlerOutput(sourceDir, targetDir, kwItem, startedAtM
   return metadata.length;
 }
 
-function checkMediaCrawlerReady() {
+function checkCrawlerBackend() {
   const mainPy = path.join(crawlerDir, 'main.py');
-  if (!fs.existsSync(mainPy)) {
-    return {
-      ok: false,
-      reason: `未找到 ${mainPy}。请确认 tools/MediaCrawler 已完整检出并安装依赖。`
-    };
+  if (fs.existsSync(mainPy)) {
+    const browserDataDir = path.join(crawlerDir, 'browser_data');
+    const hasLoginState = fs.existsSync(browserDataDir) && fs.readdirSync(browserDataDir).length > 0;
+    return { ok: true, mode: 'mediacrawler', hasLoginState };
   }
-  const browserDataDir = path.join(crawlerDir, 'browser_data');
-  const hasLoginState = fs.existsSync(browserDataDir) && fs.readdirSync(browserDataDir).length > 0;
-  return { ok: true, hasLoginState };
+  const localPy = path.join(__dirname, 'local_browser_collect.py');
+  if (fs.existsSync(localPy)) {
+    const profileDir = path.join(PROJECT_ROOT, 'tools', `browser_profile_${platform}`);
+    const hasLoginState = fs.existsSync(profileDir) && fs.readdirSync(profileDir).length > 0;
+    return { ok: true, mode: 'playwright_local', hasLoginState };
+  }
+  return {
+    ok: false,
+    mode: 'none',
+    reason: `未找到 ${mainPy} 或 ${localPy}。`
+  };
 }
 
 async function reportCrawled(poseIds) {
@@ -229,13 +237,15 @@ async function main() {
     console.log(`  ${i + 1}. [${k.pose_id}] ${k.name} -> "${k.keywords_zh}"`);
   });
 
-  const envCheck = checkMediaCrawlerReady();
+  const envCheck = checkCrawlerBackend();
   if (!envCheck.ok) {
     console.error(`❌ ${envCheck.reason}`);
     if (!dryRun) process.exit(1);
-  } else if (!envCheck.hasLoginState) {
-    console.warn('⚠️  [登录态预检提示] 未检测到 tools/MediaCrawler/browser_data 持久化登录态。');
-    console.warn('    若在无人值守定时任务中运行，请先手动执行一次 MediaCrawler 扫码登录保存 Cookie！');
+  } else {
+    console.log(`🔧 采集引擎：${envCheck.mode === 'mediacrawler' ? 'MediaCrawler' : '本地可见浏览器（Playwright 扫码登录模式）'}`);
+    if (!envCheck.hasLoginState) {
+      console.warn('⚠️  [登录态预检提示] 尚未检测到历史登录态，首次运行时浏览器窗口会弹出二维码，请手机扫码登录。');
+    }
   }
 
   if (dryRun) {
@@ -250,37 +260,64 @@ async function main() {
   for (let idx = 0; idx < keywords.length; idx++) {
     const kw = keywords[idx];
     const startedAt = Date.now();
+    const kwOutDir = path.join(batchStagingDir, kw.pose_id);
     console.log(`\n[${idx + 1}/${keywords.length}] 采集关键词：${kw.keywords_zh}（目标动作 ${kw.pose_id}）`);
 
-    const pyArgs = [
-      'main.py',
-      '--platform',
-      platform,
-      '--lt',
-      'qrcode',
-      '--type',
-      'search',
-      '--keywords',
-      kw.keywords_zh,
-      '--get_comment',
-      'false',
-      '--save_data_option',
-      'json'
-    ];
-
-    const res = spawnSync('python', pyArgs, {
-      cwd: crawlerDir,
-      stdio: 'inherit',
-      env: { ...process.env, CRAWLER_MAX_NOTES_COUNT: String(maxPerKeyword) }
-    });
-
-    if (res.status !== 0) {
-      console.warn(`⚠️  关键词「${kw.keywords_zh}」采集进程退出码 ${res.status}（可能是登录态过期或风控限流），中止后续采集以保护账号。`);
-      break;
+    let copied = 0;
+    if (envCheck.mode === 'mediacrawler') {
+      const pyArgs = [
+        'main.py',
+        '--platform',
+        platform,
+        '--lt',
+        'qrcode',
+        '--type',
+        'search',
+        '--keywords',
+        kw.keywords_zh,
+        '--get_comment',
+        'false',
+        '--save_data_option',
+        'json'
+      ];
+      const res = spawnSync('python', pyArgs, {
+        cwd: crawlerDir,
+        stdio: 'inherit',
+        env: { ...process.env, CRAWLER_MAX_NOTES_COUNT: String(maxPerKeyword) }
+      });
+      if (res.status !== 0) {
+        console.warn(`⚠️  关键词「${kw.keywords_zh}」采集进程退出码 ${res.status}（可能是登录态过期或风控限流），中止后续采集以保护账号。`);
+        break;
+      }
+      copied = collectImagesFromCrawlerOutput(path.join(crawlerDir, 'data'), kwOutDir, kw, startedAt);
+    } else {
+      const pyArgs = [
+        path.join(__dirname, 'local_browser_collect.py'),
+        '--platform',
+        platform,
+        '--keyword',
+        kw.keywords_zh,
+        '--pose-id',
+        kw.pose_id,
+        '--prop-name',
+        kw.prop_name || '',
+        '--out-dir',
+        kwOutDir,
+        '--max-items',
+        String(maxPerKeyword),
+        '--min-likes',
+        String(minLikes)
+      ];
+      const res = spawnSync('python', pyArgs, { cwd: PROJECT_ROOT, stdio: 'inherit' });
+      if (res.status !== 0) {
+        console.warn(`⚠️  关键词「${kw.keywords_zh}」本地采集退出码 ${res.status}（如未完成扫码可重新运行）。`);
+        break;
+      }
+      copied = fs.existsSync(kwOutDir)
+        ? fs.readdirSync(kwOutDir).filter((f) => /\.(jpe?g|png|webp)$/i.test(f)).length
+        : 0;
     }
 
-    const kwOutDir = path.join(batchStagingDir, kw.pose_id);
-    const copied = collectImagesFromCrawlerOutput(path.join(crawlerDir, 'data'), kwOutDir, kw, startedAt);
     console.log(`   -> 捕获新图片 ${copied} 张`);
     crawledPoseIds.push(kw.pose_id);
 

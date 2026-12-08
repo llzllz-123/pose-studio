@@ -207,6 +207,86 @@ CREATE TABLE IF NOT EXISTS pipeline_logs (
   created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 CREATE INDEX IF NOT EXISTS idx_pipeline_logs_created ON pipeline_logs(created_at);
+
+-- 可颂同款：动作 5 维结构化拍摄建议缓存（机位站位 / 姿势道具 / 设备参数 / 穿搭影调 / 光线后期）
+CREATE TABLE IF NOT EXISTS pose_guides (
+  pose_id TEXT PRIMARY KEY REFERENCES poses(id) ON DELETE CASCADE,
+  guide_json TEXT NOT NULL DEFAULT '{}',
+  source TEXT NOT NULL DEFAULT 'deterministic' CHECK (source IN ('deterministic','ai','manual')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
+-- 可颂同款：5 维拍摄建议质量投票（有用 +1 / 待优化 -1）
+CREATE TABLE IF NOT EXISTS pose_guide_votes (
+  pose_id TEXT NOT NULL REFERENCES poses(id) ON DELETE CASCADE,
+  dimension TEXT NOT NULL,
+  up_count INTEGER NOT NULL DEFAULT 0,
+  down_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  PRIMARY KEY (pose_id, dimension)
+);
+
+-- 可颂同款：参考图实景站位贴纸标注（模特站位 / 摄影师机位 / 视线箭头 / 光源方向）
+CREATE TABLE IF NOT EXISTS pose_annotations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pose_id TEXT NOT NULL REFERENCES poses(id) ON DELETE CASCADE,
+  image_index INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL CHECK (kind IN ('model','camera','arrow','light')),
+  x REAL NOT NULL,
+  y REAL NOT NULL,
+  angle REAL NOT NULL DEFAULT 0,
+  label TEXT NOT NULL DEFAULT '',
+  contributor_name TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_pose_annotations_pose ON pose_annotations(pose_id, image_index);
+
+-- 可颂同款：多用户 Wiki 众包共建者档案与积分荣誉表
+CREATE TABLE IF NOT EXISTS contributors (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  nickname TEXT NOT NULL UNIQUE,
+  role_tag TEXT NOT NULL DEFAULT '摄影师',
+  points INTEGER NOT NULL DEFAULT 0,
+  accepted_revisions INTEGER NOT NULL DEFAULT 0,
+  accepted_corrections INTEGER NOT NULL DEFAULT 0,
+  annotations_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
+-- 可颂同款：Wiki 众包共建修订提案与审核流
+CREATE TABLE IF NOT EXISTS pose_revisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pose_id TEXT NOT NULL REFERENCES poses(id) ON DELETE CASCADE,
+  contributor_name TEXT NOT NULL,
+  contributor_role TEXT NOT NULL DEFAULT '摄影师',
+  patch_json TEXT NOT NULL DEFAULT '{}',
+  before_json TEXT NOT NULL DEFAULT '{}',
+  summary TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT '待审' CHECK (status IN ('待审','已采纳','已驳回')),
+  review_note TEXT NOT NULL DEFAULT '',
+  points_awarded INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  reviewed_at TEXT DEFAULT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pose_revisions_pose ON pose_revisions(pose_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pose_revisions_status ON pose_revisions(status, created_at DESC);
+
+-- 可颂同款：动作纠错工单与审核流（error_correction_reason）
+CREATE TABLE IF NOT EXISTS pose_corrections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pose_id TEXT NOT NULL REFERENCES poses(id) ON DELETE CASCADE,
+  contributor_name TEXT NOT NULL,
+  reason_type TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT '待处理' CHECK (status IN ('待处理','已修复','已忽略')),
+  review_note TEXT NOT NULL DEFAULT '',
+  points_awarded INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  reviewed_at TEXT DEFAULT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pose_corrections_status ON pose_corrections(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pose_corrections_pose ON pose_corrections(pose_id, status);
 `;
 
 let db;
@@ -222,7 +302,13 @@ function runMigrations(database) {
   // P0-1：pose_images 区分 real / illustration，并存翻转哈希加速去重
   ensureColumn(database, 'pose_images', 'image_kind', `TEXT NOT NULL DEFAULT 'real'`);
   ensureColumn(database, 'pose_images', 'phash_flip', `TEXT DEFAULT ''`);
+  ensureColumn(database, 'pose_annotations', 'contributor_name', `TEXT NOT NULL DEFAULT ''`);
   database.exec(`UPDATE pose_images SET image_kind = 'illustration' WHERE is_placeholder = 1 AND image_kind = 'real'`);
+
+  // 高频筛选与首图查询复合索引（消除大图库全表扫描）
+  database.exec(`CREATE INDEX IF NOT EXISTS idx_poses_status_channel_prop ON poses(status, source_channel, main_prop_id)`);
+  database.exec(`CREATE INDEX IF NOT EXISTS idx_pose_images_real_lookup ON pose_images(pose_id, image_kind, is_placeholder, sort_order, id)`);
+  database.exec(`CREATE INDEX IF NOT EXISTS idx_pose_scenes_lookup ON pose_scenes(pose_id, kind, scene_element_id)`);
 
   // discovery_inbox 增加五关流水线与自动配对字段
   ensureColumn(database, 'discovery_inbox', 'phash_flip', `TEXT DEFAULT ''`);
@@ -235,6 +321,8 @@ function runMigrations(database) {
   ensureColumn(database, 'discovery_inbox', 'candidate_matches_json', `TEXT NOT NULL DEFAULT '[]'`);
   ensureColumn(database, 'discovery_inbox', 'reject_reason', `TEXT DEFAULT ''`);
   ensureColumn(database, 'discovery_inbox', 'source_pipe', `TEXT NOT NULL DEFAULT 'C'`);
+  ensureColumn(database, 'discovery_inbox', 'note_content', `TEXT DEFAULT ''`);
+  ensureColumn(database, 'discovery_inbox', 'extra_images_json', `TEXT NOT NULL DEFAULT '[]'`);
   database.exec(`CREATE INDEX IF NOT EXISTS idx_inbox_match ON discovery_inbox(review_status, match_tier, match_score DESC)`);
   database.exec(`CREATE INDEX IF NOT EXISTS idx_inbox_matched_pose ON discovery_inbox(matched_pose_id, review_status)`);
 }

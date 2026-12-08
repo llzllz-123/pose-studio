@@ -5,7 +5,23 @@ import multer from 'multer';
 import { config, loadWeights } from '../config.js';
 import { isAdminAuthRequired } from '../security.js';
 import { getDb, tx, parseJson } from '../db.js';
-import { listPoses, getPoseDetail, loadMatchData, getDictionaries, toCard } from '../services/poseRepo.js';
+import { listPoses, getPoseDetail, getPoseDetailsBatch, loadMatchData, getDictionaries, toCard } from '../services/poseRepo.js';
+import {
+  refreshPoseGuideWithAI,
+  votePoseGuide,
+  addPoseAnnotation,
+  deletePoseAnnotation,
+  getSmartFavoritesSummary
+} from '../services/shootGuideService.js';
+import {
+  getPoseWikiSummary,
+  submitPoseRevision,
+  submitPoseCorrection,
+  getWikiLeaderboard,
+  getWikiPendingCount,
+  CORRECTION_REASONS,
+  ROLE_TAGS
+} from '../services/wikiService.js';
 import { matchPoses } from '../services/matchEngine.js';
 import { saveSceneImage } from '../services/imageService.js';
 import { recognizeSceneImage, polishMatchReason } from '../services/aiGateway.js';
@@ -68,6 +84,7 @@ apiRouter.get('/health', (req, res) => {
     )
     .get().n;
   const inboxPending = db.prepare(`SELECT COUNT(*) AS n FROM discovery_inbox WHERE review_status = '待审'`).get().n;
+  const wikiPending = getWikiPendingCount().total;
   const mediaBytes = calcMediaBytes(config.mediaDir);
   res.json({
     ok: true,
@@ -75,6 +92,7 @@ apiRouter.get('/health', (req, res) => {
     draftCount,
     illustrationDraftCount,
     inboxPending,
+    wikiPending,
     mediaMB: Math.round((mediaBytes / 1024 / 1024) * 100) / 100,
     geminiConfigured: Boolean(cfg.gemini.apiKey),
     geminiBaseUrl: cfg.gemini.baseUrl,
@@ -102,6 +120,78 @@ apiRouter.get('/poses/:id', (req, res) => {
   const detail = getPoseDetail(req.params.id);
   if (!detail) return res.status(404).json({ error: '动作不存在' });
   res.json(detail);
+});
+
+// —— 5 维拍摄建议 AI 润色 / 投票 & 实景站位贴纸标注（借鉴可颂 shoot_position） ——
+apiRouter.post('/poses/:id/guide/refresh', async (req, res) => {
+  const detail = getPoseDetail(req.params.id);
+  if (!detail) return res.status(404).json({ error: '动作不存在' });
+  try {
+    const guide = await refreshPoseGuideWithAI(detail);
+    res.json(guide);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+apiRouter.post('/poses/:id/guide/vote', (req, res) => {
+  try {
+    const out = votePoseGuide(req.params.id, req.body?.dimension, req.body?.vote);
+    res.json(out);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+apiRouter.post('/poses/:id/annotations', (req, res) => {
+  try {
+    const ann = addPoseAnnotation(req.params.id, req.body || {});
+    res.json(ann);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+apiRouter.delete('/poses/:id/annotations/:annId', (req, res) => {
+  res.json(deletePoseAnnotation(req.params.id, req.params.annId));
+});
+
+// —— 智能收藏夹聚合统计（借鉴可颂 smart_collect：零建文件夹自动按道具/风格/场景/景别分组） ——
+apiRouter.get('/favorites/smart-summary', (_req, res) => {
+  res.json(getSmartFavoritesSummary());
+});
+
+// —— 多用户 Wiki 众包共建 / 三级荣誉墙 / 纠错提报（借鉴可颂 SPCoCreate + error_correction） ——
+apiRouter.get('/poses/:id/wiki', (req, res) => {
+  const detail = getPoseDetail(req.params.id);
+  if (!detail) return res.status(404).json({ error: '动作不存在' });
+  res.json({
+    ...getPoseWikiSummary(req.params.id, detail),
+    correction_reasons: CORRECTION_REASONS,
+    role_tags: ROLE_TAGS
+  });
+});
+
+apiRouter.post('/poses/:id/revisions', (req, res) => {
+  try {
+    const rev = submitPoseRevision(req.params.id, req.body || {});
+    res.json({ ok: true, revision: rev });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+apiRouter.post('/poses/:id/corrections', (req, res) => {
+  try {
+    const corr = submitPoseCorrection(req.params.id, req.body || {});
+    res.json({ ok: true, correction: corr });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+apiRouter.get('/wiki/leaderboard', (_req, res) => {
+  res.json(getWikiLeaderboard());
 });
 
 // —— 场景识别（上传环境照 → 1280px 压缩落盘 → Gemini 识别 + 受控词表校验） ——
@@ -137,9 +227,9 @@ apiRouter.post('/match', async (req, res) => {
     weights
   );
 
-  // 补充完整卡片展示信息（缩略图、模特口令、真人还原要点、参数胶囊）
+  // 批量查询卡片完整展示信息（消除 N+1 SQLite 查询）
   const ids = matched.results.map((r) => r.pose.id);
-  const detailMap = new Map(ids.map((id) => [id, getPoseDetail(id)]));
+  const detailMap = getPoseDetailsBatch(ids);
 
   const items = [];
   for (const r of matched.results) {
@@ -245,9 +335,10 @@ function hydrateSession(sessionRow) {
   const rawItems = db
     .prepare('SELECT * FROM shoot_items WHERE session_id = ? ORDER BY sort_order, rowid')
     .all(sessionRow.id);
+  const detailMap = getPoseDetailsBatch(rawItems.map((it) => it.pose_id));
   const items = rawItems
     .map((it) => {
-      const detail = getPoseDetail(it.pose_id);
+      const detail = detailMap.get(it.pose_id);
       if (!detail) return null;
       return {
         pose_id: it.pose_id,

@@ -135,16 +135,16 @@ async function syncGalleryByKeyword(keyword, maxItems = 6) {
     }
   }
 
-  // 2) 免 Key 兜底：Wikimedia Commons 公开人像检索（将长词精简为 2~3 个核心英文词，大幅提升命中率）
+  // 2) 免 Key 兜底：Wikimedia Commons 公开人像检索（面向中日韩受众，优先东亚人像短词，剔除欧美古典油画）
   if (added.length < maxItems) {
     try {
-      const stopWords = new Set(['full', 'body', 'or', 'half', 'pose', 'candid', 'motion', 'traditional', 'over', 'shoulder', 'handheld']);
+      const stopWords = new Set(['full', 'body', 'or', 'half', 'pose', 'candid', 'motion', 'traditional', 'over', 'shoulder', 'handheld', 'east']);
       const tokens = q
         .toLowerCase()
         .split(/[^a-z0-9]+/)
         .filter((w) => w.length >= 3 && !stopWords.has(w));
-      const shortWords = [...new Set(['portrait', ...tokens])].slice(0, 3);
-      const shortQuery = shortWords.join(' ');
+      const shortWords = [...new Set(['asian', 'portrait', ...tokens.filter((t) => t !== 'asian')])].slice(0, 3);
+      const shortQuery = `${shortWords.join(' ')} photography`;
 
       const apiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(shortQuery + ' filetype:bitmap')}&gsrlimit=${Math.min(15, maxItems * 3)}&prop=imageinfo&iiprop=url|extmetadata&iiurlwidth=1280&format=json`;
       const resp = await fetch(apiUrl, {
@@ -570,17 +570,20 @@ export function acceptInboxItem(inboxId, overrides = {}) {
       draft.posture_type === '动态抓拍' ? '动态抓拍' : '静态摆拍'
     );
 
-    db.prepare(
+    const insertPoseImg = db.prepare(
       `INSERT INTO pose_images (
         pose_id, thumb_path, large_path, width, height, image_type, image_kind, dimension_type,
         source_platform, source_url, author, likes, collects, collected_at, is_self_use_only, is_placeholder, phash, phash_flip, sort_order
-      ) VALUES (?, ?, ?, ?, ?, '原参考图', 'real', ?, ?, ?, ?, ?, ?, date('now','localtime'), 1, 0, ?, ?, 0)`
-    ).run(
+      ) VALUES (?, ?, ?, ?, ?, ?, 'real', ?, ?, ?, ?, ?, ?, date('now','localtime'), 1, 0, ?, ?, ?)`
+    );
+
+    insertPoseImg.run(
       poseId,
       item.thumb_path,
       item.large_path,
       item.width,
       item.height,
+      '原参考图',
       draft.dimension_type || item.dimension_type || '三次元',
       item.source_platform || '联网采集',
       item.source_url || '',
@@ -588,8 +591,33 @@ export function acceptInboxItem(inboxId, overrides = {}) {
       Number(metrics.likes || 0),
       Number(metrics.collects || 0),
       item.phash || '',
-      item.phash_flip || ''
+      item.phash_flip || '',
+      0
     );
+
+    // 将同帖整套连拍附图一并上架到该动作的多图轮播中
+    const extraImages = parseJson(item.extra_images_json, []);
+    for (let idx = 0; idx < extraImages.length; idx++) {
+      const ex = extraImages[idx];
+      if (!ex?.thumb_path) continue;
+      insertPoseImg.run(
+        poseId,
+        ex.thumb_path,
+        ex.large_path || ex.thumb_path,
+        ex.width || item.width,
+        ex.height || item.height,
+        '多图连拍变体',
+        draft.dimension_type || item.dimension_type || '三次元',
+        item.source_platform || '联网采集',
+        item.source_url || '',
+        item.author || '',
+        Number(metrics.likes || 0),
+        Number(metrics.collects || 0),
+        ex.phash || '',
+        ex.phash_flip || '',
+        idx + 1
+      );
+    }
 
     const sceneIdMap = new Map(db.prepare('SELECT name, id FROM scene_elements').all().map((s) => [s.name, s.id]));
     for (const sName of Array.isArray(draft.fit_scenes) ? draft.fit_scenes : []) {

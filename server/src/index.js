@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import express from 'express';
 import { config } from './config.js';
 import { getDb } from './db.js';
@@ -24,6 +25,30 @@ export function createApp({ configOverride } = {}) {
 
   // 适配 Caddy 等反向代理，正确识别 HTTPS (X-Forwarded-Proto)
   app.set('trust proxy', 1);
+
+  // 原生 Brotli/Gzip 响应压缩中间件（借鉴可颂弱网省流：零外部依赖压缩 JSON/HTML/JS/CSS）
+  app.use((req, res, next) => {
+    const ae = String(req.headers['accept-encoding'] || '');
+    const algo = ae.includes('br') ? 'br' : ae.includes('gzip') ? 'gzip' : '';
+    if (!algo || req.path.startsWith('/media/')) return next();
+
+    const origJson = res.json.bind(res);
+    res.json = (body) => {
+      const jsonStr = JSON.stringify(body);
+      if (typeof jsonStr !== 'string' || jsonStr.length < 1024) return origJson(body);
+      const buf = Buffer.from(jsonStr, 'utf8');
+      const compressed =
+        algo === 'br'
+          ? zlib.brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } })
+          : zlib.gzipSync(buf, { level: 6 });
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', algo);
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Length', String(compressed.length));
+      return res.send(compressed);
+    };
+    next();
+  });
 
   app.use(express.json({ limit: '10mb' }));
   app.use(express.urlencoded({ extended: false }));
@@ -124,7 +149,7 @@ export function createApp({ configOverride } = {}) {
   return app;
 }
 
-if (import.meta.url === `file://${process.argv[1].replace(/\\/g, '/')}` || process.argv[1]?.endsWith('index.js')) {
+if (import.meta.url === `file://${(process.argv[1] || '').replace(/\\/g, '/')}` || process.argv[1]?.endsWith('index.js')) {
   const sec = validateStartupSecurity(config);
   if (!sec.ok) {
     console.error(sec.message);

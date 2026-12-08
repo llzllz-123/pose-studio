@@ -270,6 +270,11 @@ export async function inspectAndTagCandidate({ imageBuffer, mimeType = 'image/jp
       is_face_only_selfie: isFaceOnlySelfie,
       pose_clarity_score: poseClarity,
       quality_score: qualityScore,
+      subject_region: ['east_asian', 'other', 'unknown'].includes(raw.subject_region)
+        ? raw.subject_region
+        : /小红书|抖音|Bangumi|国风|汉服|日系|韩系|港风|古风/i.test(`${meta.source_platform || ''} ${meta.title || ''}`)
+          ? 'east_asian'
+          : 'unknown',
       ai_generated: aiGenerated
     };
   };
@@ -292,7 +297,8 @@ export async function inspectAndTagCandidate({ imageBuffer, mimeType = 'image/jp
     );
   }
 
-  const prompt = `你是专业人像摄影导演、动作拆解师与图库质检员。请分析这张候选参考图（来源频道：${meta.source_channel || '爆款'}，作品：${meta.work_title || '未知'}，标题：${meta.title || '无'}），输出严格 JSON。
+  const noteSnippet = String(meta.note_content || '').trim().slice(0, 600);
+  const prompt = `你是专业人像摄影导演、动作拆解师与图库质检员。请分析这张候选参考图（来源频道：${meta.source_channel || '爆款'}，作品：${meta.work_title || '未知'}，标题：${meta.title || '无'}${noteSnippet ? `，原帖正文参考：${noteSnippet}` : ''}），输出严格 JSON。
 
 质检与打标硬规则：
 1. 构图质检：如果照片只是大头自拍/只露脸、或者裁切过碎看不清半身/全身肢体姿态关系，请把 is_face_only_selfie 设为 true，shot_type 设为 "特写仅露脸"，pose_clarity_score 给 1~2 分。
@@ -301,7 +307,8 @@ export async function inspectAndTagCandidate({ imageBuffer, mimeType = 'image/jp
 4. posture_type 只能从 [站、坐、倚、走、回眸、卧、动态抓拍] 中选 1 个。
 5. dimension_type 只能从 [三次元、二次元] 中选 1 个（真人摄影选 "三次元"，动漫/插画选 "二次元"）。
 6. pose_description 用 15~35 字客观描述人物身体朝向、手脚姿态与道具持握方式（用于与草稿动作自动配对）。
-7. model_directive 为 20~45 字可直接念给模特听的口令。`;
+7. model_directive 为 20~45 字可直接念给模特听的口令。
+8. subject_region 判断画面人物是否为东亚（中日韩）面容：是填 "east_asian"，非东亚面容填 "other"，背影或无法判断填 "unknown"。`;
 
   const schema = {
     type: 'OBJECT',
@@ -326,7 +333,8 @@ export async function inspectAndTagCandidate({ imageBuffer, mimeType = 'image/jp
       variant_tip: { type: 'STRING' },
       is_face_only_selfie: { type: 'BOOLEAN' },
       pose_clarity_score: { type: 'NUMBER' },
-      quality_score: { type: 'NUMBER' }
+      quality_score: { type: 'NUMBER' },
+      subject_region: { type: 'STRING', enum: ['east_asian', 'other', 'unknown'] }
     },
     required: [
       'name',
@@ -420,8 +428,82 @@ export async function generatePoseDraft({ imageBuffer, mimeType = 'image/webp', 
   return inspectAndTagCandidate({ imageBuffer, mimeType, meta });
 }
 
+/**
+ * 职责 5（借鉴可颂 AIShootSuggestion 5 维枚举）：
+ * 基于当前动作真实元数据生成 5 维结构化外拍执行建议，未配置 Key 或异常时优雅回退至确定性建议。
+ */
+export async function generateFiveDimShootGuide(detail, fallbackGuide) {
+  if (!config.gemini.apiKey) {
+    return {
+      source: 'deterministic',
+      guide: fallbackGuide,
+      message: '未配置 GEMINI_API_KEY，已使用确定性规则引擎生成 5 维外拍建议'
+    };
+  }
+
+  const prompt = `你是资深人像外拍导演与摄影指导。请根据以下已确认的真实动作信息，输出 5 个维度的精炼实战建议（严格 JSON，不要编造与主道具矛盾的元素）：
+动作名：${detail.name}
+主道具：${detail.prop}（用法：${detail.prop_usage || '自然配合'}）
+姿态与景别：${detail.posture_type} / ${detail.shot_type} / 身体朝向：${detail.body_angle || '自然'}
+模特口令：${detail.model_directive}
+摄影师机位：${detail.camera_setup || '眼平'} / 焦段：${detail.focal_length || '50mm'}
+适配场景：${(detail.fit_scenes || []).join('、') || '通用外景'}
+适配穿搭与风格：${(detail.fit_outfits || []).join('、') || '日常'} / ${(detail.fit_styles || []).join('、') || '自然'}
+实拍光影说明：${detail.adaptation_note || '自然光优先'}
+
+输出格式：每个维度包含 title（6~10字）、summary（20~42字一句话核心结论）、bullets（2~3条每条18~36字的落地执行细节）。`;
+
+  const dimSchema = {
+    type: 'OBJECT',
+    properties: {
+      title: { type: 'STRING' },
+      summary: { type: 'STRING' },
+      bullets: { type: 'ARRAY', items: { type: 'STRING' } }
+    },
+    required: ['title', 'summary', 'bullets']
+  };
+
+  try {
+    const raw = await callGemini({
+      parts: [{ text: prompt }],
+      responseSchema: {
+        type: 'OBJECT',
+        properties: {
+          location_guide: dimSchema,
+          pose_prop: dimSchema,
+          device_param: dimSchema,
+          dress_style: dimSchema,
+          post_light: dimSchema
+        },
+        required: ['location_guide', 'pose_prop', 'device_param', 'dress_style', 'post_light']
+      },
+      maxOutputTokens: 1100
+    });
+    const merged = {};
+    for (const k of ['location_guide', 'pose_prop', 'device_param', 'dress_style', 'post_light']) {
+      const item = raw?.[k];
+      merged[k] = {
+        title: String(item?.title || fallbackGuide[k].title).trim(),
+        summary: String(item?.summary || fallbackGuide[k].summary).trim(),
+        bullets:
+          Array.isArray(item?.bullets) && item.bullets.length
+            ? item.bullets.map((b) => String(b).trim()).filter(Boolean).slice(0, 3)
+            : fallbackGuide[k].bullets
+      };
+    }
+    return { source: 'ai', guide: merged, message: '已由 Gemini AI 智能润色 5 维外拍执行建议' };
+  } catch (err) {
+    return {
+      source: 'deterministic',
+      guide: fallbackGuide,
+      message: `AI 暂不可用（${err.message}），已自动回退至确定性 5 维建议`
+    };
+  }
+}
+
 function buildHeuristicDraft(meta = {}, propNames = ['空手']) {
-  const tags = String(meta.tags || meta.title || '').toLowerCase();
+  const fullText = `${meta.tags || ''} ${meta.title || ''} ${meta.note_content || ''}`;
+  const tags = fullText.toLowerCase();
   let mainProp = meta.main_prop || '空手';
   const propGuesses = [
     ['剑', ['sword', 'katana', 'blade', '剑', '刀']],
@@ -429,7 +511,9 @@ function buildHeuristicDraft(meta = {}, propNames = ['空手']) {
     ['伞', ['umbrella', 'parasol', '伞']],
     ['花', ['flower', 'bouquet', 'petal', '花']],
     ['扇子', ['fan', '扇']],
-    ['书', ['book', 'reading', '书']]
+    ['书', ['book', 'reading', '书']],
+    ['灯笼', ['lantern', '灯笼']],
+    ['帽子', ['hat', '帽子', '草帽', '贝雷帽']]
   ];
   for (const [p, kws] of propGuesses) {
     if (propNames.includes(p) && kws.some((k) => tags.includes(k))) {
@@ -439,30 +523,64 @@ function buildHeuristicDraft(meta = {}, propNames = ['空手']) {
   }
   const isAnime = meta.source_channel === '番剧' || meta.dimension_type === '二次元';
   const isMovie = meta.source_channel === '电影';
+  const cleanNote = String(meta.note_content || '').replace(/\s+/g, ' ').trim();
+  const posture =
+    /回眸|回头|转头/.test(tags)
+      ? '回眸'
+      : /坐着|坐姿|长凳|台阶坐/.test(tags)
+        ? '坐'
+        : /倚靠|靠墙|靠栏杆/.test(tags)
+          ? '倚'
+          : /走路|迈步|漫步/.test(tags)
+            ? '走'
+            : /抓拍|奔跑|转圈|甩发/.test(tags)
+              ? '动态抓拍'
+              : '站';
+  const sceneGuesses = [];
+  const sceneKeywords = [
+    ['废墟', /废墟|废弃|废土|烂尾|工业风/],
+    ['草地', /草地|草坪|公园/],
+    ['海边', /海边|沙滩|大海/],
+    ['花海', /花海|花丛|油菜花|向日葵/],
+    ['街道', /街道|马路|街头|扫街/],
+    ['窗边', /窗边|窗户|室内窗/],
+    ['古墙', /古墙|红墙|老墙|古城/],
+    ['竹林', /竹林|树林|森林/],
+    ['台阶', /台阶|楼梯|石阶/],
+    ['巷子', /巷子|小巷|胡同/]
+  ];
+  for (const [sName, re] of sceneKeywords) {
+    if (re.test(fullText)) sceneGuesses.push(sName);
+  }
+  const mergedScenes = [...new Set([...(Array.isArray(meta.fit_scenes) ? meta.fit_scenes : []), ...sceneGuesses])];
   return {
     name: meta.title || (meta.character_name ? `${meta.character_name} · 招牌定格姿` : `${meta.source_channel || '灵感'}人像姿势`),
     main_prop: propNames.includes(mainProp) ? mainProp : '空手',
     prop_usage: mainProp === '空手' ? '自然垂落/扶发' : '手持定格',
-    posture_type: tags.includes('looking_back') || tags.includes('回眸') ? '回眸' : '站',
+    posture_type: posture,
     body_angle: '侧面45°',
     eye_direction: '看远方',
     model_directive:
       meta.model_directive ||
-      '身体微侧 45 度重心放后脚，肩膀放松下沉，下巴微收，眼神顺着道具或光源方向看出去。',
+      (cleanNote.length >= 16
+        ? cleanNote.slice(0, 88)
+        : '身体微侧 45 度重心放后脚，肩膀放松下沉，下巴微收，眼神顺着道具或光源方向看出去。'),
     adaptation_note:
       meta.adaptation_note ||
-      (isAnime
-        ? '二次元转真人要点：避免僵直站桩，摄影师蹲低用 35mm 轻仰拍拉长比例，让助手轻扬衣摆/发丝抓拍动态瞬间。'
-        : isMovie
-          ? '电影感还原要点：利用门框/枝叶做前景虚化遮挡，保留侧逆光轮廓，引导模特视线投向画框外营造叙事感。'
-          : '自然光优先选择侧逆光时段，连拍 3~5 张捕捉呼吸放松瞬间。'),
-    camera_setup: isAnime ? '低机位 15° 仰拍，留出上方天空呼吸感' : '与模特视线平齐，三分法构图',
-    focal_length: isMovie ? '50mm / 85mm' : '35mm / 85mm',
-    shot_type: '半身',
+      (cleanNote
+        ? `原帖拍摄干货：${cleanNote.slice(0, 180)}`
+        : isAnime
+          ? '二次元转真人要点：避免僵直站桩，摄影师蹲低用 35mm 轻仰拍拉长比例，让助手轻扬衣摆/发丝抓拍动态瞬间。'
+          : isMovie
+            ? '电影感还原要点：利用门框/枝叶做前景虚化遮挡，保留侧逆光轮廓，引导模特视线投向画框外营造叙事感。'
+            : '自然光优先选择侧逆光时段，连拍 3~5 张捕捉呼吸放松瞬间。'),
+    camera_setup: meta.camera_setup || (isAnime ? '低机位 15° 仰拍，留出上方天空呼吸感' : '与模特视线平齐，三分法构图'),
+    focal_length: meta.focal_length || (isMovie ? '50mm / 85mm' : '35mm / 85mm'),
+    shot_type: meta.shot_type || (/全身/.test(fullText) ? '全身' : '半身'),
     dimension_type: isAnime ? '二次元' : '三次元',
-    fit_scenes: meta.fit_scenes || (mainProp === '剑' ? ['竹林', '古墙'] : mainProp === '伞' ? ['巷子', '桥'] : ['窗边', '草地', '街道']),
-    fit_styles: isAnime ? ['奇幻', '日系'] : isMovie ? ['电影感', '港风'] : ['现代', '日系'],
-    fit_outfits: isAnime ? ['Cosplay/幻想', 'JK/制服'] : ['长裙', '日常'],
+    fit_scenes: mergedScenes.length ? mergedScenes.slice(0, 4) : (mainProp === '剑' ? ['竹林', '古墙'] : mainProp === '伞' ? ['巷子', '桥'] : ['窗边', '草地', '街道']),
+    fit_styles: Array.isArray(meta.fit_styles) && meta.fit_styles.length ? meta.fit_styles : (isAnime ? ['奇幻', '日系'] : isMovie ? ['电影感', '港风'] : /古风|汉服|国风/.test(fullText) ? ['古风'] : /日系/.test(fullText) ? ['日系', '现代'] : ['现代', '日系']),
+    fit_outfits: Array.isArray(meta.fit_outfits) && meta.fit_outfits.length ? meta.fit_outfits : (isAnime ? ['Cosplay/幻想', 'JK/制服'] : ['长裙', '日常']),
     difficulty: 2,
     variant_tip: '备选变体：保持机位不变，让模特轻轻闭眼或转头回看镜头抓拍一张眼神特写。',
     ai_generated: false

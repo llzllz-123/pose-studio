@@ -18,6 +18,11 @@ import {
   enqueueBuffersForPipeline,
   getPipelineFunnelStats
 } from '../services/pipelineService.js';
+import {
+  listAdminWikiQueue,
+  reviewPoseRevision,
+  reviewPoseCorrection
+} from '../services/wikiService.js';
 
 export const adminRouter = express.Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
@@ -38,6 +43,29 @@ adminRouter.use((req, res, next) => {
 
 adminRouter.get('/poses', (req, res) => {
   res.json(listPoses({ ...req.query, includeAll: true, size: req.query.size || 100 }));
+});
+
+// —— 多用户 Wiki 众包共建与纠错审核队列（受 ADMIN_PASSWORD 保护） ——
+adminRouter.get('/wiki/queue', (req, res) => {
+  res.json(listAdminWikiQueue({ status: req.query.status || 'pending' }));
+});
+
+adminRouter.post('/wiki/revisions/:id/review', (req, res) => {
+  try {
+    const out = reviewPoseRevision(req.params.id, req.body || {});
+    res.json({ ...out, pose: out.status === '已采纳' ? getPoseDetail(out.pose_id) : undefined });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+adminRouter.post('/wiki/corrections/:id/review', (req, res) => {
+  try {
+    const out = reviewPoseCorrection(req.params.id, req.body || {});
+    res.json(out);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
 });
 
 adminRouter.post('/poses', (req, res) => {
@@ -443,40 +471,60 @@ adminRouter.post('/pipeline/run-cloud-sync', async (req, res) => {
   }
 });
 
-// —— 通道 B：本地电脑 MediaCrawler 批量推送到五关流水线（支持 ?async=1 异步队列秒返 202） ——
-adminRouter.post('/sync-inbox', upload.array('images', 30), async (req, res) => {
+// —— 通道 B：本地电脑批量推送到五关流水线（支持 post_group_id / source_url 自动聚合为「整帖套图 + 正文」；支持 ?async=1） ——
+adminRouter.post('/sync-inbox', upload.array('images', 50), async (req, res) => {
   const metaList = JSON.parse(req.body?.metadata || '[]');
   const files = req.files || [];
   const asyncMode = req.query.async === '1' || req.body?.async === '1' || req.body?.async === 'true';
 
-  if (asyncMode) {
-    const queued = enqueueBuffersForPipeline(
-      files.map((f, i) => ({
-        buffer: f.buffer,
-        meta: {
-          source_pipe: 'B',
-          source_channel: '爆款',
-          source_platform: 'MediaCrawler本地采集',
-          ...(metaList[i] || {})
-        }
-      }))
-    );
-    return res.status(202).json({ ok: true, async: true, total: files.length, ...queued });
-  }
-
-  const results = [];
+  // 将带相同 post_group_id（或标记 group_as_set 且同 source_url）的文件聚合成「一条套图候选」
+  const grouped = [];
+  const groupIndex = new Map();
   for (let i = 0; i < files.length; i++) {
-    const out = await ingestBufferToInbox(files[i].buffer, {
+    const m = {
       source_pipe: 'B',
       source_channel: '爆款',
       source_platform: 'MediaCrawler本地采集',
       ...(metaList[i] || {})
-    });
+    };
+    const gKey = m.post_group_id || (m.group_as_set && m.source_url ? m.source_url : '');
+    if (gKey && groupIndex.has(gKey)) {
+      const head = grouped[groupIndex.get(gKey)];
+      head.meta.extraBuffers.push({ buffer: files[i].buffer, raw_image_url: m.raw_image_url || '' });
+    } else {
+      const entry = {
+        buffer: files[i].buffer,
+        meta: { ...m, extraBuffers: [] }
+      };
+      if (gKey) groupIndex.set(gKey, grouped.length);
+      grouped.push(entry);
+    }
+  }
+
+  if (asyncMode) {
+    const queued = enqueueBuffersForPipeline(grouped);
+    return res.status(202).json({ ok: true, async: true, total: grouped.length, fileCount: files.length, ...queued });
+  }
+
+  const results = [];
+  for (const item of grouped) {
+    const out = await ingestBufferToInbox(item.buffer, item.meta);
     results.push(out);
   }
   const imported = results.filter((r) => !r.skipped).length;
+  const importedImages = results.reduce((acc, r) => acc + (!r.skipped ? Number(r.imageCount || 1) : 0), 0);
   const dedupSkipped = results.filter((r) => r.skipped && r.stage === 'dedup').length;
   const qualitySkipped = results.filter((r) => r.skipped && (r.stage === 'quality_local' || r.stage === 'quality_ai')).length;
   const matchedHigh = results.filter((r) => !r.skipped && r.match?.match_tier === 'high').length;
-  res.json({ ok: true, total: files.length, imported, dedupSkipped, qualitySkipped, matchedHigh, results });
+  res.json({
+    ok: true,
+    total: grouped.length,
+    fileCount: files.length,
+    imported,
+    importedImages,
+    dedupSkipped,
+    qualitySkipped,
+    matchedHigh,
+    results
+  });
 });

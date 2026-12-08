@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BookOpen, Camera, ClipboardList, Inbox, Settings } from 'lucide-react';
-import { api, loadOfflineSessionMirror, saveOfflineSessionMirror } from './api.js';
+import { BookOpen, Camera, ClipboardList, Inbox, Settings, Trophy } from 'lucide-react';
+import { api, loadOfflineSessionMirror, saveOfflineSessionMirror, prefetchApi, getContributorProfile } from './api.js';
 import CatalogView from './views/CatalogView.jsx';
 import MatchView from './views/MatchView.jsx';
 import ShootListView from './views/ShootListView.jsx';
 import InboxView from './views/InboxView.jsx';
 import AdminView from './views/AdminView.jsx';
 import PoseDetailModal from './components/PoseDetailModal.jsx';
+import WikiLeaderboardModal from './components/WikiLeaderboardModal.jsx';
 
 const SPLASH_SEEN_KEY = 'pose_studio_splash_seen';
 
@@ -18,7 +19,21 @@ export default function App() {
   const [health, setHealth] = useState(null);
   const [session, setSession] = useState(() => loadOfflineSessionMirror() || { items: [], done_count: 0, total_count: 0 });
   const [activePoseId, setActivePoseId] = useState(null);
+  const [activePoseSeed, setActivePoseSeed] = useState(null);
   const [activeSceneElements, setActiveSceneElements] = useState([]);
+  const [leaderboardOpen, setLeaderboardOpen] = useState(false);
+  const [contributorProfile, setContributorProfile] = useState(() => getContributorProfile());
+
+  function handleOpenPose(poseId, seedPose = null) {
+    setActivePoseId(poseId);
+    setActivePoseSeed(seedPose);
+  }
+
+  function handlePrefetchTab(tabKey) {
+    if (tabKey === 'match') prefetchApi('/api/prop-presets');
+    else if (tabKey === 'list') prefetchApi('/api/sessions/history');
+    else if (tabKey === 'inbox') prefetchApi('/api/inbox?status=%E5%BE%85%E5%AE%A1');
+  }
 
   useEffect(() => {
     const seen = sessionStorage.getItem(SPLASH_SEEN_KEY);
@@ -115,6 +130,9 @@ export default function App() {
               <button
                 key={key}
                 type="button"
+                data-flight-target={key === 'list' ? 'list' : undefined}
+                onPointerDown={() => handlePrefetchTab(key)}
+                onMouseEnter={() => handlePrefetchTab(key)}
                 onClick={() => setTab(key)}
                 className={`px-4 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
                   tab === key ? 'bg-[#E8554D] text-white' : 'text-[#5E554E] hover:text-[#221F1D]'
@@ -126,10 +144,22 @@ export default function App() {
             ))}
           </nav>
 
-          {/* 右上角：发现新图（带小红点计数）+ 后台管理入口 */}
-          <div className="flex items-center gap-2">
+          {/* 右上角：Wiki 荣誉墙 + 发现新图（带小红点计数）+ 后台管理入口（带共建待审红点） */}
+          <div className="flex items-center gap-1.5 sm:gap-2">
             <button
               type="button"
+              onPointerDown={() => prefetchApi('/api/wiki/leaderboard')}
+              onClick={() => setLeaderboardOpen(true)}
+              aria-label="Wiki 共建荣誉墙"
+              className="min-h-[38px] px-2.5 sm:px-3 rounded-full text-xs font-medium inline-flex items-center gap-1 border bg-white text-[#5E554E] border-[#E8E0D5] hover:border-[#E8554D] hover:text-[#221F1D] transition-colors"
+            >
+              <Trophy className="w-3.5 h-3.5 text-[#E8554D]" />
+              <span className="hidden lg:inline">{contributorProfile.nickname || '荣誉墙'}</span>
+            </button>
+
+            <button
+              type="button"
+              onPointerDown={() => handlePrefetchTab('inbox')}
               onClick={() => setTab('inbox')}
               className={`relative min-h-[38px] px-3 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 border transition-colors ${
                 tab === 'inbox' ? 'bg-[#E8554D] text-white border-[#E8554D]' : 'bg-white text-[#221F1D] border-[#E8E0D5]'
@@ -152,12 +182,17 @@ export default function App() {
               type="button"
               onClick={() => setTab('admin')}
               aria-label="后台管理"
-              className={`min-h-[38px] px-3 rounded-full text-xs font-medium inline-flex items-center gap-1 border transition-colors ${
+              className={`relative min-h-[38px] px-3 rounded-full text-xs font-medium inline-flex items-center gap-1 border transition-colors ${
                 tab === 'admin' ? 'bg-[#221F1D] text-white border-[#221F1D]' : 'bg-white text-[#5E554E] border-[#E8E0D5]'
               }`}
             >
               <Settings className="w-3.5 h-3.5" />
               <span className="hidden md:inline">库管理</span>
+              {(health?.wikiPending || 0) > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-[#E8554D] text-white">
+                  {health.wikiPending}
+                </span>
+              )}
             </button>
           </div>
         </div>
@@ -169,7 +204,7 @@ export default function App() {
           <CatalogView
             dicts={dicts}
             shootPoseIds={shootPoseIds}
-            onOpenPose={setActivePoseId}
+            onOpenPose={handleOpenPose}
             onLikePose={handleLikePose}
             onToggleFav={handleToggleFav}
             onAddShoot={handleAddSingleShoot}
@@ -181,7 +216,7 @@ export default function App() {
           <MatchView
             dicts={dicts}
             shootPoseIds={shootPoseIds}
-            onOpenPose={setActivePoseId}
+            onOpenPose={handleOpenPose}
             onAddShootBatch={handleAddBatchShoot}
             onSceneContextChange={setActiveSceneElements}
           />
@@ -191,7 +226,7 @@ export default function App() {
           <ShootListView
             session={session}
             onSessionUpdated={handleSessionUpdated}
-            onOpenPose={setActivePoseId}
+            onOpenPose={handleOpenPose}
             onGoCatalog={() => setTab('catalog')}
           />
         )}
@@ -199,7 +234,7 @@ export default function App() {
         {tab === 'inbox' && <InboxView dicts={dicts} onAccepted={refreshCore} />}
 
         {tab === 'admin' && (
-          <AdminView dicts={dicts} health={health} onDataMutated={refreshCore} onOpenPose={setActivePoseId} />
+          <AdminView dicts={dicts} health={health} onDataMutated={refreshCore} onOpenPose={handleOpenPose} />
         )}
       </main>
 
@@ -219,6 +254,7 @@ export default function App() {
 
           <button
             type="button"
+            onPointerDown={() => handlePrefetchTab('match')}
             onClick={() => setTab('match')}
             className="h-full flex flex-col items-center justify-center"
           >
@@ -234,6 +270,8 @@ export default function App() {
 
           <button
             type="button"
+            data-flight-target="list"
+            onPointerDown={() => handlePrefetchTab('list')}
             onClick={() => setTab('list')}
             className={`relative h-full flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold ${
               tab === 'list' ? 'text-[#E8554D]' : 'text-[#766E67]'
@@ -245,17 +283,29 @@ export default function App() {
         </div>
       </nav>
 
-      {/* 动作详情弹窗（四件套 + 变体 + 现场打分） */}
+      {/* 动作详情弹窗（四件套 + 5 维建议 + 实景贴纸 + 变体 + 现场打分，0ms Prepage 秒开） */}
       <PoseDetailModal
         poseId={activePoseId}
+        initialPose={activePoseSeed}
         inShootList={activePoseId ? shootPoseIds.has(activePoseId) : false}
         activeSceneElements={activeSceneElements}
-        onClose={() => setActivePoseId(null)}
-        onSelectPose={setActivePoseId}
+        onClose={() => {
+          setActivePoseId(null);
+          setActivePoseSeed(null);
+        }}
+        onSelectPose={handleOpenPose}
         onLikePose={handleLikePose}
         onToggleFav={handleToggleFav}
         onAddShoot={handleAddSingleShoot}
         onFeedbackSaved={refreshCore}
+        onOpenLeaderboard={() => setLeaderboardOpen(true)}
+      />
+
+      {/* 全站 Wiki 共建荣誉墙弹窗 */}
+      <WikiLeaderboardModal
+        open={leaderboardOpen}
+        onClose={() => setLeaderboardOpen(false)}
+        onProfileSaved={setContributorProfile}
       />
     </div>
   );

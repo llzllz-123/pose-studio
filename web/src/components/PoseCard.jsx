@@ -1,6 +1,7 @@
 import React from 'react';
 import { Heart, Bookmark, Plus, Check } from 'lucide-react';
-import { formatCount } from '../api.js';
+import { formatCount, prefetchPoseDetail } from '../api.js';
+import { spawnFlightParticle } from '../utils/masonryLayout.js';
 
 const CHANNEL_BADGE = {
   爆款: { icon: '🔥', label: '爆款' },
@@ -24,16 +25,19 @@ export default function PoseCard({ pose, matchPercent, inShootList, onOpen, onLi
 
   return (
     <article
-      onClick={() => onOpen(pose.id)}
-      className="group mb-3 break-inside-avoid rounded-[18px] bg-white shadow-[0_2px_12px_rgba(34,31,29,0.05)] hover:shadow-[0_8px_24px_rgba(34,31,29,0.10)] transition-all cursor-pointer overflow-hidden border border-[#EFEAE2]"
+      onClick={() => onOpen(pose.id, pose)}
+      onPointerDown={() => prefetchPoseDetail(pose)}
+      onMouseEnter={() => prefetchPoseDetail(pose)}
+      className="masonry-card-item group mb-3 rounded-[18px] bg-white shadow-[0_2px_12px_rgba(34,31,29,0.05)] hover:shadow-[0_8px_24px_rgba(34,31,29,0.10)] transition-all cursor-pointer overflow-hidden border border-[#EFEAE2]"
     >
-      {/* 缩略图区域（懒加载 + 固定宽高比防抖动） */}
+      {/* 缩略图区域（懒加载 + 固定宽高比防抖动 + 异步解码） */}
       <div className="relative w-full bg-[#F2ECE4] overflow-hidden" style={{ aspectRatio: ratio }}>
         {cover.thumb ? (
           <img
             src={cover.thumb}
             alt={pose.name}
             loading="lazy"
+            decoding="async"
             className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
           />
         ) : (
@@ -115,6 +119,7 @@ export default function PoseCard({ pose, matchPercent, inShootList, onOpen, onLi
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
+                if (!pose.is_fav) spawnFlightParticle(e, '[data-flight-target="fav"]', '#E8554D');
                 onToggleFav?.(pose);
               }}
               aria-label="收藏动作"
@@ -132,6 +137,7 @@ export default function PoseCard({ pose, matchPercent, inShootList, onOpen, onLi
             type="button"
             onClick={(e) => {
               e.stopPropagation();
+              if (!inShootList) spawnFlightParticle(e, '[data-flight-target="list"]', '#E8554D');
               onAddShoot?.(pose.id);
             }}
             className={`min-h-[34px] px-2.5 py-1 rounded-full text-[11px] font-medium inline-flex items-center gap-1 transition-colors ${

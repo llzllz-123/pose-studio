@@ -38,3 +38,9 @@
 .animate-soft-in {
   animation: softFadeIn 0.28s ease-out both;
 }
+
+/* 借鉴可颂长列表优化：降低屏幕外瀑布流卡片的绘制与布局开销 */
+.masonry-card-item {
+  content-visibility: auto;
+  contain-intrinsic-size: 220px 360px;
+}

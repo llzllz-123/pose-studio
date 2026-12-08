@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Camera, Sparkles, Plus, Check, ChevronDown, ChevronUp, BookmarkPlus, Trash2, Wand2 } from 'lucide-react';
-import { api, compressImageFile } from '../api.js';
+import { api, compressImageFile, extractQuickExif, prefetchPoseDetail } from '../api.js';
 
 export default function MatchView({
   dicts,
@@ -24,6 +24,7 @@ export default function MatchView({
   const fileRef = useRef(null);
   const [recognizing, setRecognizing] = useState(false);
   const [sceneImage, setSceneImage] = useState('');
+  const [sceneExif, setSceneExif] = useState(null);
   const [sceneNotice, setSceneNotice] = useState('');
   const [elements, setElements] = useState([
     { name: '古墙', confidence: 0.94 },
@@ -104,7 +105,12 @@ export default function MatchView({
     setRecognizing(true);
     setSceneNotice('');
     try {
-      const compressed = await compressImageFile(rawFile, 1280, 0.82);
+      // 借鉴可颂 SPCreateMapImageLocationExp：压缩上传前先提取原图 EXIF（焦距/光圈/机型/GPS 机位坐标）
+      const [exifInfo, compressed] = await Promise.all([
+        extractQuickExif(rawFile),
+        compressImageFile(rawFile, 1280, 0.82)
+      ]);
+      setSceneExif(exifInfo?.hasExif ? exifInfo : null);
       const fd = new FormData();
       fd.append('image', compressed);
       const res = await api('/api/scene/recognize', { method: 'POST', body: fd });
@@ -144,7 +150,7 @@ export default function MatchView({
       pose_ids: targetItems.map((it) => it.pose_id),
       match_map: matchMap,
       scene_image_path: sceneImage,
-      scene: { elements, light, depth, standingPoints },
+      scene: { elements, light, depth, standingPoints, exif: sceneExif },
       props: selectedProps,
       people
     });
@@ -332,9 +338,23 @@ export default function MatchView({
         {sceneImage && (
           <div className="relative h-44 w-full bg-[#221F1D]">
             <img src={sceneImage} alt="现场环境照" className="w-full h-full object-cover opacity-90" />
-            <span className="absolute top-3 left-3 px-2.5 py-1 rounded-full text-xs bg-black/55 text-white">
-              📍 当前实拍环境照（已前端压缩上传）
-            </span>
+            <div className="absolute top-3 left-3 flex flex-wrap items-center gap-1.5">
+              <span className="px-2.5 py-1 rounded-full text-xs bg-black/55 text-white">
+                📍 当前实拍环境照（已前端压缩上传）
+              </span>
+              {sceneExif?.hasExif && (
+                <span className="px-2.5 py-1 rounded-full text-[11px] bg-[#E8554D]/90 text-white font-medium">
+                  {[
+                    sceneExif.model,
+                    sceneExif.focalLength,
+                    sceneExif.fNumber,
+                    sceneExif.gps ? `GPS ${sceneExif.gps.lat}, ${sceneExif.gps.lng}` : ''
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+              )}
+            </div>
           </div>
         )}
 
@@ -505,7 +525,12 @@ export default function MatchView({
                 key={item.pose_id}
                 className="rounded-[20px] bg-white border border-[#EFEAE2] p-3.5 shadow-[0_2px_12px_rgba(34,31,29,0.04)] space-y-2.5"
               >
-                <div className="flex gap-3.5" onClick={() => onOpenPose(item.pose_id)}>
+                <div
+                  className="flex gap-3.5"
+                  onPointerDown={() => prefetchPoseDetail(p)}
+                  onMouseEnter={() => prefetchPoseDetail(p)}
+                  onClick={() => onOpenPose(item.pose_id, p)}
+                >
                   <div className="relative w-24 h-32 sm:w-28 sm:h-36 rounded-[14px] overflow-hidden bg-[#F2ECE4] shrink-0 cursor-pointer">
                     {p.cover?.thumb && <img src={p.cover.thumb} alt={p.name} loading="lazy" className="w-full h-full object-cover" />}
                     <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-black/55 text-white">
@@ -567,7 +592,7 @@ export default function MatchView({
                         pose_ids: [item.pose_id],
                         match_map: { [item.pose_id]: item.match_percent },
                         scene_image_path: sceneImage,
-                        scene: { elements, light, depth, standingPoints },
+                        scene: { elements, light, depth, standingPoints, exif: sceneExif },
                         props: selectedProps,
                         people
                       })

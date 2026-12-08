@@ -17,6 +17,7 @@ import {
   rejectInboxItem,
   getPipelineFunnelStats
 } from '../src/services/pipelineService.js';
+import { acceptInboxItem } from '../src/services/discoveryService.js';
 
 /** 生成具有清晰纹理与非对称结构的测试 PNG（可通过清晰度检测且具有独特 dHash） */
 async function makeSharpPatternPng(seed = 1, width = 600, height = 800) {
@@ -140,12 +141,25 @@ test('管线测试 2：去重关（原图 + 镜像翻转 + 拒绝哈希黑名单
   const beforeRejCount = db.prepare('SELECT COUNT(*) AS n FROM rejected_hashes').get().n;
 
   try {
+    // 0) 小红书/抖音低于 1000 赞硬门槛拦截
+    const lowLikeBuf = await makeSharpPatternPng(200);
+    const lowLikeOut = await runPipelineForBuffer(lowLikeBuf, {
+      source_pipe: 'B',
+      source_platform: '小红书',
+      source_url: 'https://www.xiaohongshu.com/explore/test-low-likes',
+      metrics: { likes: 350, collects: 50 }
+    });
+    assert.equal(lowLikeOut.skipped, true);
+    assert.equal(lowLikeOut.stage, 'quality_local');
+    assert.match(lowLikeOut.reason, /点赞不足/);
+
     // 1) 低分辨率拦截
     const lowResBuf = await makeSharpPatternPng(201, 200, 260);
     const lowResOut = await runPipelineForBuffer(lowResBuf, {
       source_pipe: 'B',
       source_platform: '小红书',
-      source_url: 'https://www.xiaohongshu.com/explore/test-lowres'
+      source_url: 'https://www.xiaohongshu.com/explore/test-lowres',
+      metrics: { likes: 1500, collects: 300 }
     });
     assert.equal(lowResOut.skipped, true);
     assert.equal(lowResOut.stage, 'quality_local');
@@ -155,7 +169,8 @@ test('管线测试 2：去重关（原图 + 镜像翻转 + 拒绝哈希黑名单
     const blurOut = await runPipelineForBuffer(blurBuf, {
       source_pipe: 'B',
       source_platform: '小红书',
-      source_url: 'https://www.xiaohongshu.com/explore/test-blur'
+      source_url: 'https://www.xiaohongshu.com/explore/test-blur',
+      metrics: { likes: 1500, collects: 300 }
     });
     assert.equal(blurOut.skipped, true);
     assert.equal(blurOut.stage, 'quality_local');
@@ -166,6 +181,7 @@ test('管线测试 2：去重关（原图 + 镜像翻转 + 拒绝哈希黑名单
       source_pipe: 'B',
       source_platform: '小红书',
       source_url: 'https://www.xiaohongshu.com/explore/test-selfie',
+      metrics: { likes: 2200, collects: 400 },
       _mockVision: {
         name: '大头自拍',
         main_prop: '空手',
@@ -188,6 +204,7 @@ test('管线测试 2：去重关（原图 + 镜像翻转 + 拒绝哈希黑名单
       source_pipe: 'B',
       source_platform: '小红书',
       source_url: 'https://www.xiaohongshu.com/explore/test-good-1',
+      metrics: { likes: 3800, collects: 900 },
       _mockVision: {
         name: '竹林持剑回眸',
         main_prop: '剑',
@@ -197,6 +214,7 @@ test('管线测试 2：去重关（原图 + 镜像翻转 + 拒绝哈希黑名单
         is_face_only_selfie: false,
         pose_clarity_score: 5,
         quality_score: 4.5,
+        subject_region: 'east_asian',
         fit_scenes: ['竹林', '火星基地自创词', '古墙'],
         fit_styles: ['古风'],
         pose_description: '侧身持剑回眸看镜头',
@@ -254,7 +272,7 @@ test('管线测试 2：去重关（原图 + 镜像翻转 + 拒绝哈希黑名单
       db.prepare('DELETE FROM discovery_inbox WHERE id = ?').run(id);
     }
     db.prepare(`DELETE FROM rejected_hashes WHERE reason = '测试淘汰'`).run();
-    db.prepare(`DELETE FROM pipeline_logs WHERE source_platform IN ('小红书','抖音') AND reason LIKE '%测试%' OR reason LIKE '%分辨率%' OR reason LIKE '%模糊%' OR reason LIKE '%自拍%' OR reason LIKE '%重复%' OR reason LIKE '%黑名单%'`).run();
+    db.prepare(`DELETE FROM pipeline_logs WHERE source_platform IN ('小红书','抖音') AND (reason LIKE '%测试%' OR reason LIKE '%分辨率%' OR reason LIKE '%模糊%' OR reason LIKE '%自拍%' OR reason LIKE '%重复%' OR reason LIKE '%黑名单%' OR reason LIKE '%点赞不足%')`).run();
     for (const m of createdMedia) removeMedia(m);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM rejected_hashes').get().n, beforeRejCount);
   }
@@ -301,6 +319,7 @@ test('管线测试 3：自动配对打分规则与快审台「换上这张」转
       source_pipe: 'B',
       source_platform: '小红书',
       source_url: '',
+      metrics: { likes: 1600, collects: 300 },
       _mockVision: {
         name: '竹林持剑回眸',
         main_prop: '剑',
@@ -400,6 +419,54 @@ test('管线测试 3：自动配对打分规则与快审台「换上这张」转
     if (badSourceInboxId) db.prepare('DELETE FROM discovery_inbox WHERE id = ?').run(badSourceInboxId);
     db.prepare('DELETE FROM poses WHERE id = ?').run(poseId);
     db.prepare(`DELETE FROM pipeline_logs WHERE matched_pose_id = ?`).run(poseId);
+    for (const m of createdMedia) removeMedia(m);
+  }
+});
+
+test('管线测试 4：整帖多图套图 + 正文内容一键入库与多图轮播上架', async () => {
+  const db = getDb();
+  let inboxId = null;
+  let newPoseId = null;
+  const createdMedia = [];
+
+  try {
+    const img1 = await makeSharpPatternPng(401);
+    const img2 = await makeSharpPatternPng(402);
+    const img3 = await makeSharpPatternPng(403);
+
+    const out = await runPipelineForBuffer(img1, {
+      source_pipe: 'B',
+      source_platform: '小红书',
+      source_url: 'https://www.xiaohongshu.com/explore/test-full-set',
+      author: '套图测试博主',
+      title: '逆光废墟整套姿势合集',
+      note_content: '下午四点逆光在废墟草地连拍三张，转身回眸最自然！#逆光拍照 #废墟',
+      metrics: { likes: 5600, collects: 1200 },
+      extraBuffers: [{ buffer: img2 }, { buffer: img3 }]
+    });
+
+    assert.equal(out.skipped, false);
+    assert.equal(out.imageCount, 3, '应完整保留封面 + 2 张内页套图共 3 张');
+    inboxId = out.id;
+
+    const inboxRow = db.prepare('SELECT thumb_path, large_path, extra_images_json, note_content FROM discovery_inbox WHERE id = ?').get(inboxId);
+    createdMedia.push(inboxRow.thumb_path, inboxRow.large_path);
+    const extras = JSON.parse(inboxRow.extra_images_json);
+    assert.equal(extras.length, 2);
+    for (const ex of extras) createdMedia.push(ex.thumb_path, ex.large_path);
+    assert.match(inboxRow.note_content, /下午四点逆光/);
+
+    // 整套采纳另建新动作 -> 3 张图全部写入 pose_images 轮播
+    const accepted = acceptInboxItem(inboxId);
+    newPoseId = accepted.pose_id;
+    const detail = getPoseDetail(newPoseId);
+    assert.equal(detail.images.length, 3, '上架后的新动作应包含整套 3 张轮播图');
+    assert.equal(detail.images[0].image_type, '原参考图');
+    assert.equal(detail.images[1].image_type, '多图连拍变体');
+    assert.equal(detail.images[2].image_type, '多图连拍变体');
+  } finally {
+    if (newPoseId) db.prepare('DELETE FROM poses WHERE id = ?').run(newPoseId);
+    if (inboxId) db.prepare('DELETE FROM discovery_inbox WHERE id = ?').run(inboxId);
     for (const m of createdMedia) removeMedia(m);
   }
 });

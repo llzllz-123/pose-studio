@@ -3,10 +3,12 @@ import { Plus, Upload, Download, AlertTriangle, Check, Trash2, KeyRound, ImagePl
 import { api, compressImageFile, getAdminPassword, setAdminPassword } from '../api.js';
 
 export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) {
-  const [section, setSection] = useState('poses'); // poses | missing | fits | dicts | backup
+  const [section, setSection] = useState('poses'); // poses | wiki | missing | fits | dicts | backup
   const [pwdInput, setPwdInput] = useState(getAdminPassword());
   const [poses, setPoses] = useState([]);
   const [missingQueue, setMissingQueue] = useState([]);
+  const [wikiQueue, setWikiQueue] = useState({ pending: { revisions: 0, corrections: 0, total: 0 }, revisions: [], corrections: [] });
+  const [wikiFilter, setWikiFilter] = useState('pending'); // pending | all
   const [pipelineStats, setPipelineStats] = useState(null);
   const [runningCloudSync, setRunningCloudSync] = useState(false);
   const [statusFilter, setStatusFilter] = useState('');
@@ -37,18 +39,24 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
 
   async function refreshAdmin() {
     try {
-      const [poseRes, fitsRes, sugRes, mqRes, statsRes] = await Promise.all([
+      const [poseRes, fitsRes, sugRes, mqRes, statsRes, wikiRes] = await Promise.all([
         api(`/api/admin/poses?size=100${statusFilter ? `&status=${encodeURIComponent(statusFilter)}` : ''}`),
         api('/api/admin/fit-scores'),
         api('/api/feedback/suggestions'),
         api('/api/admin/missing-queue').catch(() => ({ items: [] })),
-        api('/api/admin/pipeline/stats?days=7').catch(() => null)
+        api('/api/admin/pipeline/stats?days=7').catch(() => null),
+        api(`/api/admin/wiki/queue?status=${encodeURIComponent(wikiFilter)}`).catch(() => ({
+          pending: { revisions: 0, corrections: 0, total: 0 },
+          revisions: [],
+          corrections: []
+        }))
       ]);
       setPoses(poseRes.items || []);
       setFitScores(fitsRes || []);
       setSuggestions(sugRes || []);
       setMissingQueue(mqRes?.items || []);
       setPipelineStats(statsRes);
+      if (wikiRes) setWikiQueue(wikiRes);
     } catch (e) {
       setNotice(e.message);
     }
@@ -56,7 +64,43 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
 
   useEffect(() => {
     refreshAdmin();
-  }, [statusFilter]);
+  }, [statusFilter, wikiFilter]);
+
+  async function handleReviewRevision(id, action) {
+    try {
+      const res = await api(`/api/admin/wiki/revisions/${id}/review`, {
+        method: 'POST',
+        body: { action }
+      });
+      flash(
+        action === 'approve'
+          ? `已采纳并自动合并到动作 ${res.pose_id}，贡献者获得 +${res.points_awarded || 15} 荣誉分！`
+          : `已驳回修订提案 #${id}`
+      );
+      await refreshAdmin();
+      onDataMutated?.();
+    } catch (err) {
+      flash(err.message);
+    }
+  }
+
+  async function handleReviewCorrection(id, action) {
+    try {
+      const res = await api(`/api/admin/wiki/corrections/${id}/review`, {
+        method: 'POST',
+        body: { action }
+      });
+      flash(
+        action === 'resolve'
+          ? `已标记纠错 #${id} 为「已修复」，贡献者获得 +${res.points_awarded || 10} 荣誉分！`
+          : `已忽略纠错工单 #${id}`
+      );
+      await refreshAdmin();
+      onDataMutated?.();
+    } catch (err) {
+      flash(err.message);
+    }
+  }
 
   function flash(msg) {
     setNotice(msg);
@@ -302,6 +346,7 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
       <div className="flex gap-2 overflow-x-auto no-scrollbar">
         {[
           ['poses', '📸 动作主表维护'],
+          ['wiki', `🤝 共建与纠错审核 (${wikiQueue.pending?.total || 0})`],
           ['missing', `🎯 缺图清单 & 管线 (${missingQueue.length})`],
           ['fits', '🧠 道具×场景契合表'],
           ['dicts', '📚 道具 & 场景字典'],
@@ -789,6 +834,173 @@ export default function AdminView({ dicts, health, onDataMutated, onOpenPose }) 
                 </span>
               ))}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* 1.5 多用户 Wiki 众包共建与纠错审核流 */}
+      {section === 'wiki' && (
+        <div className="space-y-4">
+          <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-editorial font-bold text-base text-[#221F1D]">🤝 多用户 Wiki 共建与纠错审核台</h3>
+              <p className="text-xs text-[#6E655E] mt-0.5">
+                待审共建提案 <b>{wikiQueue.pending?.revisions || 0}</b> 条 · 待处理纠错工单 <b>{wikiQueue.pending?.corrections || 0}</b> 条（采纳后原子合并回主表并自动发放荣誉积分）
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 text-xs">
+              {[
+                ['pending', '仅看待处理'],
+                ['all', '全部审核记录']
+              ].map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setWikiFilter(k)}
+                  className={`min-h-[34px] px-3 rounded-full border font-semibold ${
+                    wikiFilter === k ? 'bg-[#E8554D] text-white border-[#E8554D]' : 'bg-[#FAF7F2] text-[#5E554E] border-[#E7DFD4]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* A. Wiki 共建修订提案 Diff 审核 */}
+          <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 space-y-3">
+            <div className="text-xs font-bold text-[#221F1D]">✏️ Wiki 共建修订提案（{wikiQueue.revisions?.length || 0}）</div>
+            {(!wikiQueue.revisions || wikiQueue.revisions.length === 0) ? (
+              <div className="py-6 text-center text-xs text-[#8A817A]">当前没有待审核的 Wiki 共建提案。</div>
+            ) : (
+              <div className="space-y-3">
+                {wikiQueue.revisions.map((rev) => (
+                  <div key={rev.id} className="rounded-[16px] bg-[#FAF7F2] border border-[#EAE2D7] p-3.5 space-y-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onOpenPose?.(rev.pose_id)}
+                          className="font-bold text-[#221F1D] hover:text-[#E8554D] underline"
+                        >
+                          {rev.pose_id} · {rev.pose_name}
+                        </button>
+                        <span className="px-2 py-0.5 rounded-full bg-white border border-[#E7DFD4] text-[11px] font-medium">
+                          {rev.contributor_name}（{rev.contributor_role}）
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                            rev.status === '待审'
+                              ? 'bg-[#FFF8E1] text-[#9A5B13]'
+                              : rev.status === '已采纳'
+                                ? 'bg-[#DCFCE7] text-[#15803D]'
+                                : 'bg-[#F3F4F6] text-[#6B7280]'
+                          }`}
+                        >
+                          {rev.status}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-[#8A817A]">{rev.created_at}</span>
+                    </div>
+
+                    {rev.summary && <div className="text-[#5E554E]">📝 说明：{rev.summary}</div>}
+
+                    {/* 逐字段 Diff 对比卡片 */}
+                    <div className="space-y-1.5">
+                      {(rev.diffs || []).map((d) => (
+                        <div key={d.key} className="rounded-xl bg-white border border-[#EFEAE2] p-2.5 space-y-1">
+                          <div className="text-[11px] font-bold text-[#5E554E]">{d.label}</div>
+                          <div className="text-[11px] text-[#8A817A] line-through">原：{d.before}</div>
+                          <div className="text-xs text-[#15803D] font-medium">新：{d.after}</div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {rev.status === '待审' && (
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => handleReviewRevision(rev.id, 'reject')}
+                          className="min-h-[34px] px-3.5 rounded-full bg-white border border-[#E5DDD2] text-[#6E655E] hover:border-[#221F1D] font-medium"
+                        >
+                          驳回
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleReviewRevision(rev.id, 'approve')}
+                          className="min-h-[34px] px-4 rounded-full bg-[#E8554D] hover:bg-[#D9463E] text-white font-semibold inline-flex items-center gap-1"
+                        >
+                          <Check className="w-3.5 h-3.5" /> 采纳并合并入库
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* B. 纠错工单审核 */}
+          <div className="rounded-[20px] bg-white border border-[#EFEAE2] p-4 space-y-3">
+            <div className="text-xs font-bold text-[#221F1D]">🚩 动作纠错工单（{wikiQueue.corrections?.length || 0}）</div>
+            {(!wikiQueue.corrections || wikiQueue.corrections.length === 0) ? (
+              <div className="py-6 text-center text-xs text-[#8A817A]">当前没有待处理的纠错工单。</div>
+            ) : (
+              <div className="space-y-2.5">
+                {wikiQueue.corrections.map((c) => (
+                  <div key={c.id} className="rounded-[16px] bg-[#FAF7F2] border border-[#EAE2D7] p-3.5 space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onOpenPose?.(c.pose_id)}
+                          className="font-bold text-[#221F1D] hover:text-[#E8554D] underline"
+                        >
+                          {c.pose_id} · {c.pose_name}
+                        </button>
+                        <span className="px-2 py-0.5 rounded-full bg-[#FFF1F0] text-[#C83E37] font-semibold text-[11px]">
+                          {c.reason_type}
+                        </span>
+                        <span className="text-[#6E655E]">提报人：{c.contributor_name}</span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                            c.status === '待处理'
+                              ? 'bg-[#FFF8E1] text-[#9A5B13]'
+                              : c.status === '已修复'
+                                ? 'bg-[#DCFCE7] text-[#15803D]'
+                                : 'bg-[#F3F4F6] text-[#6B7280]'
+                          }`}
+                        >
+                          {c.status}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-[#8A817A]">{c.created_at}</span>
+                    </div>
+
+                    <div className="rounded-xl bg-white border border-[#EFEAE2] p-2.5 text-[#3B3531]">{c.detail}</div>
+
+                    {c.status === '待处理' && (
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleReviewCorrection(c.id, 'ignore')}
+                          className="min-h-[32px] px-3 rounded-full bg-white border border-[#E5DDD2] text-[#6E655E]"
+                        >
+                          忽略
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleReviewCorrection(c.id, 'resolve')}
+                          className="min-h-[32px] px-3.5 rounded-full bg-[#221F1D] text-white font-semibold inline-flex items-center gap-1"
+                        >
+                          <Check className="w-3.5 h-3.5" /> 确认已修复 (+10分)
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

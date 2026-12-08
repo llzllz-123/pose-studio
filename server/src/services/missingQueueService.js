@@ -36,16 +36,16 @@ const STYLE_EN = {
   奇幻: 'fantasy cosplay'
 };
 
-/** 供进水管 A（TMDB / Bangumi 作品映射源）按高频道具+风格映射检索词 */
+/** 供进水管 A（TMDB / Bangumi 作品映射源）按高频道具+风格映射检索词（面向中日韩受众，纯东亚电影/番剧片单） */
 const WORK_MAPPING_RULES = [
-  { props: ['剑'], styles: ['古风', '奇幻'], movies: ['卧虎藏龙', '英雄', '绣春刀'], anime: ['鬼灭之刃', '犬夜叉', '死神'] },
-  { props: ['伞'], styles: ['古风', '日系', '港风'], movies: ['花样年华', '影', '青蛇'], anime: ['紫罗兰永恒花园', '言叶之庭'] },
-  { props: ['法杖'], styles: ['奇幻'], movies: ['指环王', '哈利波特'], anime: ['葬送的芙莉莲', '魔卡少女樱'] },
-  { props: ['灯笼'], styles: ['古风', '港风'], movies: ['大红灯笼高高挂', '妖猫传'], anime: ['千与千寻', '药屋少女的呢喃'] },
+  { props: ['剑'], styles: ['古风', '奇幻'], movies: ['卧虎藏龙', '英雄', '绣春刀', '影'], anime: ['鬼灭之刃', '犬夜叉', '浪客剑心'] },
+  { props: ['伞'], styles: ['古风', '日系', '港风'], movies: ['花样年华', '青蛇', '海街日记'], anime: ['紫罗兰永恒花园', '言叶之庭'] },
+  { props: ['法杖'], styles: ['奇幻'], movies: ['妖猫传', '阴阳师'], anime: ['葬送的芙莉莲', '魔卡少女樱'] },
+  { props: ['灯笼'], styles: ['古风', '港风'], movies: ['大红灯笼高高挂', '妖猫传', '长安三万里'], anime: ['千与千寻', '药屋少女的呢喃'] },
   { props: ['扇子'], styles: ['古风'], movies: ['霸王别姬', '满城尽带黄金甲'], anime: ['鬼灭之刃', '药屋少女的呢喃'] },
-  { props: ['书'], styles: ['日系', '法式', '现代'], movies: ['情书', '爱在黎明破晓前'], anime: ['紫罗兰永恒花园', '冰菓'] },
-  { props: ['花'], styles: ['法式', '日系', '现代'], movies: ['海街日记', '傲慢与偏见'], anime: ['花名未闻', '四月是你的谎言'] },
-  { props: ['空手', '帽子', '小道具'], styles: ['港风', '电影感', '现代'], movies: ['重庆森林', '堕落天使', '爱乐之城'], anime: ['电锯人', '孤独摇滚'] }
+  { props: ['书'], styles: ['日系', '法式', '现代'], movies: ['情书', '花束般的恋爱', '春逝'], anime: ['紫罗兰永恒花园', '冰菓'] },
+  { props: ['花'], styles: ['法式', '日系', '现代'], movies: ['海街日记', '花与爱丽丝', '小森林'], anime: ['花名未闻', '四月是你的谎言'] },
+  { props: ['空手', '帽子', '小道具'], styles: ['港风', '电影感', '现代'], movies: ['重庆森林', '堕落天使', '分手的决心', '情书'], anime: ['电锯人', '孤独摇滚'] }
 ];
 
 /**
@@ -59,6 +59,7 @@ export function buildKeywordsForPose(pose, { relaxed = false } = {}) {
   const styles = Array.isArray(pose.fit_styles) ? pose.fit_styles : parseJson(pose.fit_styles, []);
   const primaryStyle = styles[0] || '';
   const cleanName = String(pose.name || '')
+    .replace(/待补传实拍图|待补真图|待补图|草稿|示意占位/g, ' ')
     .replace(/[·#（）()【】《》]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -76,6 +77,7 @@ export function buildKeywordsForPose(pose, { relaxed = false } = {}) {
   const keywords_zh = [...new Set(zhParts.filter(Boolean))].join(' ');
 
   const enParts = [
+    'east asian',
     PROP_EN[prop] || 'portrait',
     POSTURE_EN[posture] || 'pose',
     primaryStyle ? STYLE_EN[primaryStyle] || '' : '',

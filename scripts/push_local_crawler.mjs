@@ -55,16 +55,40 @@ function collectImageFiles(rootDir) {
 const files = collectImageFiles(dir);
 console.log(`准备从 ${dir} 推送 ${files.length} 张参考图至 ${server}/api/admin/sync-inbox${asyncMode ? '?async=1' : ''} ...`);
 
-const batchSize = 10;
-for (let i = 0; i < files.length; i += batchSize) {
-  const slice = files.slice(i, i + batchSize);
+// 按 post_group_id 聚合成批，确保同一套图的所有图片一定在同一次请求里发送（不拆散套图）
+const units = [];
+const unitMap = new Map();
+for (const fileObj of files) {
+  const m = metaByFile.get(fileObj.name) || {};
+  const gKey = m.post_group_id || (m.group_as_set && m.source_url ? m.source_url : '');
+  if (gKey && unitMap.has(gKey)) {
+    units[unitMap.get(gKey)].push({ fileObj, m });
+  } else {
+    if (gKey) unitMap.set(gKey, units.length);
+    units.push([{ fileObj, m }]);
+  }
+}
+
+const batches = [];
+let curBatch = [];
+const maxFilesPerBatch = 36;
+for (const u of units) {
+  if (curBatch.length > 0 && curBatch.length + u.length > maxFilesPerBatch) {
+    batches.push(curBatch);
+    curBatch = [];
+  }
+  curBatch.push(...u);
+}
+if (curBatch.length) batches.push(curBatch);
+
+for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+  const slice = batches[bIdx];
   const fd = new FormData();
   const metas = [];
-  for (const fileObj of slice) {
+  for (const { fileObj, m } of slice) {
     const name = fileObj.name;
     const buf = fs.readFileSync(fileObj.full);
     fd.append('images', new Blob([buf]), name);
-    const m = metaByFile.get(name) || {};
     metas.push({
       source_pipe: 'B',
       source_channel: m.source_channel || channel,
@@ -73,8 +97,13 @@ for (let i = 0; i < files.length; i += batchSize) {
       work_title: m.work_title || '',
       character_name: m.character_name || '',
       source_url: m.source_url || '',
+      raw_image_url: m.raw_image_url || '',
       author: m.author || '',
       main_prop: m.main_prop || '',
+      fit_scenes: Array.isArray(m.fit_scenes) ? m.fit_scenes : undefined,
+      note_content: m.note_content || '',
+      post_group_id: m.post_group_id || '',
+      group_as_set: Boolean(m.group_as_set || m.post_group_id),
       metrics: { likes: m.likes || 0, collects: m.collects || 0 }
     });
   }
@@ -95,10 +124,10 @@ for (let i = 0; i < files.length; i += batchSize) {
     process.exit(1);
   }
   if (json.async) {
-    console.log(`批次 ${Math.floor(i / batchSize) + 1} 已入异步队列（202 Accepted）：排队 ${json.queued} 张，后台正在过五关流水线`);
+    console.log(`批次 ${bIdx + 1} 已入异步队列（202 Accepted）：排队 ${json.queued} 套（共 ${json.fileCount} 张图）`);
   } else {
     console.log(
-      `批次 ${Math.floor(i / batchSize) + 1} 完成：入快审台 ${json.imported}/${json.total} 张（高分配对 ${json.matchedHigh ?? 0} · 去重拦截 ${json.dedupSkipped ?? 0} · 质检淘汰 ${json.qualitySkipped ?? 0}）`
+      `批次 ${bIdx + 1} 完成：入快审台 ${json.imported}/${json.total} 套（共 ${json.importedImages ?? json.imported} 张图 · 高分配对 ${json.matchedHigh ?? 0} · 去重拦截 ${json.dedupSkipped ?? 0} · 质检淘汰 ${json.qualitySkipped ?? 0}）`
     );
   }
 }

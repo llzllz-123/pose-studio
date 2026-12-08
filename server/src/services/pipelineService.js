@@ -15,6 +15,12 @@ import { inspectAndTagCandidate, rerankPoseCandidates } from './aiGateway.js';
 import { listMissingQueue, syncMissingQueueTasks } from './missingQueueService.js';
 
 const MANUAL_PLATFORMS = new Set(['manual_upload', '手机上传', '本地上传', '截图上传']);
+const SOCIAL_PLATFORMS = new Set(['小红书', '抖音', 'MediaCrawler本地采集', 'xhs', 'dy']);
+
+export function isSocialPlatform(platform = '') {
+  const p = String(platform || '').trim();
+  return SOCIAL_PLATFORMS.has(p) || /小红书|抖音|xiaohongshu|douyin/i.test(p);
+}
 
 export function logPipelineEvent({
   source_pipe = 'C',
@@ -146,6 +152,16 @@ export function scorePoseMatch(draft, missingPose) {
     reasons.push(`动作语义重合:${tokenHits.slice(0, 2).join('/')}`);
   }
 
+  // 中日韩受众策略：东亚面容参考图加权
+  const cfg = loadPipelineConfig();
+  if (cfg.preferEastAsian && draft.subject_region === 'east_asian') {
+    const bonus = Math.max(0, Number(cfg.eastAsianBonus ?? 8));
+    if (bonus > 0) {
+      score += bonus;
+      reasons.push('亚洲面容优先');
+    }
+  }
+
   return { score: Math.min(100, Math.round(score)), reasons };
 }
 
@@ -270,7 +286,23 @@ export async function runPipelineForBuffer(imageBuffer, meta = {}) {
     return { skipped: true, stage: 'dedup', duplicate: dup, reason: dup.reason };
   }
 
-  // —— 第 2 关：本地零成本质量快筛（分辨率 / 宽高比 / 模糊度） ——
+  // —— 第 2 关：本地零成本质量快筛（社媒高赞硬门槛 + 分辨率 / 宽高比 / 模糊度） ——
+  const minSocialLikes = Number(cfg.minSocialLikes ?? 1000);
+  if (!meta.skipQualityCheck && minSocialLikes > 0 && isSocialPlatform(sourcePlatform)) {
+    const likes = Number(meta.metrics?.likes ?? meta.likes ?? 0);
+    if (likes < minSocialLikes) {
+      const reason = `社媒点赞不足（${sourcePlatform} ${likes} 赞 < 门槛 ${minSocialLikes} 赞）`;
+      logPipelineEvent({
+        source_pipe: sourcePipe,
+        source_platform: sourcePlatform,
+        stage: 'quality_local',
+        outcome: 'rejected',
+        reason
+      });
+      return { skipped: true, stage: 'quality_local', reason };
+    }
+  }
+
   let quality;
   if (!meta.skipQualityCheck) {
     quality = await inspectImageQuality(imageBuffer, cfg);
@@ -312,8 +344,41 @@ export async function runPipelineForBuffer(imageBuffer, meta = {}) {
     }
   }
 
-  // —— 第 4 关：sharp 双档 WebP 压制落盘（仅压制合格图片，节省磁盘与 I/O） ——
+  // —— 第 4 关：sharp 双档 WebP 压制落盘（封面 + 同帖其余套图一并过质检压制） ——
   const processed = await processImage(imageBuffer, { sub: 'inbox', prefix: 'ibx' });
+
+  const extraImages = [];
+  const seenHashes = [[processed.phash, processed.phash_flip || hashes.phash_flip]];
+  const extraInputs = Array.isArray(meta.extraBuffers) ? meta.extraBuffers.slice(0, 11) : [];
+  for (let ei = 0; ei < extraInputs.length; ei++) {
+    const extBuf = extraInputs[ei]?.buffer || extraInputs[ei];
+    if (!Buffer.isBuffer(extBuf)) continue;
+    try {
+      const eh = await dHashPair(extBuf);
+      const dupInSet = seenHashes.some(
+        ([h1, h2]) => hamming(eh.phash, h1) <= cfg.dedupMaxHamming || (h2 && hamming(eh.phash, h2) <= cfg.dedupMaxHamming)
+      );
+      if (dupInSet) continue;
+      if (findDuplicateHash(eh.phash, eh.phash_flip, cfg.dedupMaxHamming)) continue;
+      if (!meta.skipQualityCheck) {
+        const eq = await inspectImageQuality(extBuf, cfg);
+        if (!eq.ok) continue;
+      }
+      const ep = await processImage(extBuf, { sub: 'inbox', prefix: `ibx_s${ei + 2}` });
+      seenHashes.push([ep.phash, ep.phash_flip || eh.phash_flip]);
+      extraImages.push({
+        thumb_path: ep.thumb_path,
+        large_path: ep.large_path,
+        width: ep.width,
+        height: ep.height,
+        phash: ep.phash,
+        phash_flip: ep.phash_flip || eh.phash_flip,
+        raw_image_url: extraInputs[ei]?.raw_image_url || ''
+      });
+    } catch {
+      // 跳过异常附图，不影响整套主图
+    }
+  }
 
   // —— 第 5 关：两阶段自动配对缺图队列 ——
   const missingPoses = listMissingQueue({ includeCompleted: false });
@@ -329,8 +394,8 @@ export async function runPipelineForBuffer(imageBuffer, meta = {}) {
         dimension_type, source_platform, work_title, character_name, source_url, author,
         metrics_json, ai_draft_json, phash, phash_flip, review_status,
         pipeline_status, quality_json, matched_pose_id, match_score, match_tier,
-        match_reason, candidate_matches_json, source_pipe
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '待审', 'ready', ?, ?, ?, ?, ?, ?, ?)`
+        match_reason, candidate_matches_json, source_pipe, note_content, extra_images_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '待审', 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       meta.source_channel || '爆款',
@@ -360,7 +425,9 @@ export async function runPipelineForBuffer(imageBuffer, meta = {}) {
       matchRes.match_tier,
       matchRes.match_reason,
       JSON.stringify(matchRes.candidate_matches || []),
-      sourcePipe
+      sourcePipe,
+      String(meta.note_content || '').trim(),
+      JSON.stringify(extraImages)
     );
 
   const inboxId = Number(ins.lastInsertRowid);
@@ -374,7 +441,7 @@ export async function runPipelineForBuffer(imageBuffer, meta = {}) {
     source_platform: sourcePlatform,
     stage: 'matched',
     outcome: 'passed',
-    reason: `${matchRes.match_tier}:${matchRes.match_score}`,
+    reason: `${matchRes.match_tier}:${matchRes.match_score}:set=${1 + extraImages.length}`,
     inbox_id: inboxId,
     matched_pose_id: matchRes.matched_pose_id
   });
@@ -382,6 +449,7 @@ export async function runPipelineForBuffer(imageBuffer, meta = {}) {
   return {
     skipped: false,
     id: inboxId,
+    imageCount: 1 + extraImages.length,
     draft,
     quality,
     match: matchRes
@@ -485,24 +553,30 @@ export function applyInboxToPose(inboxId, targetPoseId, overrides = {}) {
        WHERE pose_id = ? AND (image_kind = 'illustration' OR is_placeholder = 1)`
     ).run(poseId);
 
-    // 若动作已有其他真图，将旧真图顺序后移，新图排首位
-    db.prepare(
-      `UPDATE pose_images SET sort_order = sort_order + 1
-       WHERE pose_id = ? AND image_kind = 'real' AND is_placeholder = 0`
-    ).run(poseId);
+    const extraImages = parseJson(item.extra_images_json, []);
+    const shiftBy = 1 + (Array.isArray(extraImages) ? extraImages.length : 0);
 
+    // 若动作已有其他真图，将旧真图顺序后移，新套图排首位
     db.prepare(
+      `UPDATE pose_images SET sort_order = sort_order + ?
+       WHERE pose_id = ? AND image_kind = 'real' AND is_placeholder = 0`
+    ).run(shiftBy, poseId);
+
+    const insertImg = db.prepare(
       `INSERT INTO pose_images (
         pose_id, thumb_path, large_path, width, height, image_type, image_kind, dimension_type,
         source_platform, source_url, author, likes, collects, collected_at,
         is_self_use_only, is_placeholder, phash, phash_flip, sort_order
-      ) VALUES (?, ?, ?, ?, ?, '原参考图', 'real', ?, ?, ?, ?, ?, ?, date('now','localtime'), 1, 0, ?, ?, 0)`
-    ).run(
+      ) VALUES (?, ?, ?, ?, ?, ?, 'real', ?, ?, ?, ?, ?, ?, date('now','localtime'), 1, 0, ?, ?, ?)`
+    );
+
+    insertImg.run(
       poseId,
       item.thumb_path,
       item.large_path,
       item.width,
       item.height,
+      '原参考图',
       draft.dimension_type || item.dimension_type || '三次元',
       item.source_platform || '联网采集',
       item.source_url || '',
@@ -510,8 +584,32 @@ export function applyInboxToPose(inboxId, targetPoseId, overrides = {}) {
       Number(metrics.likes || 0),
       Number(metrics.collects || 0),
       item.phash || '',
-      item.phash_flip || ''
+      item.phash_flip || '',
+      0
     );
+
+    // 同帖套图全部写入该动作多图轮播
+    for (let idx = 0; idx < extraImages.length; idx++) {
+      const ex = extraImages[idx];
+      if (!ex?.thumb_path) continue;
+      insertImg.run(
+        poseId,
+        ex.thumb_path,
+        ex.large_path || ex.thumb_path,
+        ex.width || item.width,
+        ex.height || item.height,
+        '多图连拍变体',
+        draft.dimension_type || item.dimension_type || '三次元',
+        item.source_platform || '联网采集',
+        item.source_url || '',
+        item.author || '',
+        Number(metrics.likes || 0),
+        Number(metrics.collects || 0),
+        ex.phash || '',
+        ex.phash_flip || '',
+        idx + 1
+      );
+    }
 
     // 动作立即转为「可用」
     db.prepare(`UPDATE poses SET status = '可用', updated_at = datetime('now','localtime') WHERE id = ?`).run(poseId);
@@ -565,19 +663,32 @@ export function rejectInboxItem(inboxId, reason = '快审淘汰') {
   const item = db.prepare('SELECT * FROM discovery_inbox WHERE id = ?').get(inboxId);
   if (!item) return { ok: false };
 
+  const extraImages = parseJson(item.extra_images_json, []);
   if (item.phash) {
     db.prepare(
       `INSERT INTO rejected_hashes (phash, phash_flip, reason, source_platform, source_url)
        VALUES (?, ?, ?, ?, ?)`
     ).run(item.phash, item.phash_flip || '', reason, item.source_platform || '', item.source_url || '');
   }
+  for (const ex of extraImages) {
+    if (ex?.phash) {
+      db.prepare(
+        `INSERT INTO rejected_hashes (phash, phash_flip, reason, source_platform, source_url)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(ex.phash, ex.phash_flip || '', reason, item.source_platform || '', item.source_url || '');
+    }
+  }
 
   if (item.review_status !== '已采纳') {
     removeMedia(item.thumb_path);
     removeMedia(item.large_path);
+    for (const ex of extraImages) {
+      removeMedia(ex?.thumb_path);
+      removeMedia(ex?.large_path);
+    }
   }
   db.prepare(
-    `UPDATE discovery_inbox SET review_status = '已忽略', matched_pose_id = NULL, thumb_path = '', large_path = '', reject_reason = ? WHERE id = ?`
+    `UPDATE discovery_inbox SET review_status = '已忽略', matched_pose_id = NULL, thumb_path = '', large_path = '', extra_images_json = '[]', reject_reason = ? WHERE id = ?`
   ).run(reason, inboxId);
 
   logPipelineEvent({
@@ -617,12 +728,19 @@ export function listFastReviewInbox({ status = '待审', tier = '' } = {}) {
          CASE d.match_tier WHEN 'high' THEN 0 WHEN 'mid' THEN 1 ELSE 2 END,
          d.match_score DESC,
          d.id DESC
-       LIMIT 100`
+       LIMIT 300`
     )
     .all(...args);
 
   return rows.map((r) => {
     const metaCheck = validateSourceMetadata(r);
+    const extraImages = parseJson(r.extra_images_json, []);
+    const allImages = [
+      ...(r.thumb_path || r.large_path
+        ? [{ thumb_path: r.thumb_path, large_path: r.large_path || r.thumb_path, width: r.width, height: r.height }]
+        : []),
+      ...(Array.isArray(extraImages) ? extraImages : [])
+    ];
     return {
       ...r,
       metrics: parseJson(r.metrics_json, {}),
@@ -630,6 +748,10 @@ export function listFastReviewInbox({ status = '待审', tier = '' } = {}) {
       quality: parseJson(r.quality_json, {}),
       candidate_matches: parseJson(r.candidate_matches_json, []),
       matched_pose_cover: parseJson(r.matched_pose_cover_json, null),
+      extra_images: extraImages,
+      all_images: allImages,
+      image_count: allImages.length,
+      note_content: r.note_content || '',
       source_valid: metaCheck.ok,
       source_invalid_reason: metaCheck.reason
     };
