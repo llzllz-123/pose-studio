@@ -22,9 +22,11 @@ export default function InboxView({ dicts, onAccepted }) {
   const [missingPoses, setMissingPoses] = useState([]);
   const [allPoses, setAllPoses] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [tierFilter, setTierFilter] = useState('all'); // all | high | mid | low
   const [viewMode, setViewMode] = useState('focus'); // focus | grid
   const [activeIdx, setActiveIdx] = useState(0);
+  const [previewImgIdx, setPreviewImgIdx] = useState(0);
   const [showIngestBar, setShowIngestBar] = useState(false);
 
   // 随手丢 / 手动云端同步
@@ -43,19 +45,37 @@ export default function InboxView({ dicts, onAccepted }) {
   const uploadRef = useRef(null);
   const touchStartX = useRef(null);
 
-  async function loadInbox() {
-    setLoading(true);
+  async function loadInbox({ shuffle = false } = {}) {
+    if (shuffle) setRefreshing(true);
+    else setLoading(true);
     try {
+      const prevFirstId = filteredItems[activeIdx]?.id;
       const [list, missingRes, posesRes] = await Promise.all([
-        api('/api/inbox?status=待审'),
-        api('/api/missing-queue/summary').catch(() => ({ items: [] })),
-        api('/api/poses?size=200').catch(() => ({ items: [] }))
+        api('/api/inbox?status=待审', { bypassCache: shuffle }),
+        api('/api/missing-queue/summary', { bypassCache: shuffle }).catch(() => ({ items: [] })),
+        api('/api/poses?size=200', { bypassCache: shuffle }).catch(() => ({ items: [] }))
       ]);
-      setItems(list);
+      let nextList = Array.isArray(list) ? [...list] : [];
+      if (shuffle && nextList.length > 1) {
+        // Fisher-Yates 随机打乱，确保每次点刷新优先推出不同的候选照片
+        for (let i = nextList.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [nextList[i], nextList[j]] = [nextList[j], nextList[i]];
+        }
+        if (prevFirstId && nextList[0]?.id === prevFirstId) {
+          const altIdx = nextList.findIndex((x) => x.id !== prevFirstId);
+          if (altIdx > 0) {
+            [nextList[0], nextList[altIdx]] = [nextList[altIdx], nextList[0]];
+          }
+        }
+        setActiveIdx(0);
+        setMsg(`🔄 已刷新并随机换出不同候选照片（共 ${nextList.length} 张待审）`);
+      }
+      setItems(nextList);
       setMissingPoses(missingRes?.items || []);
       setAllPoses(posesRes?.items || []);
       const map = {};
-      for (const it of list) {
+      for (const it of nextList) {
         map[it.id] = {
           name: it.draft?.name || `${it.source_channel}灵感动作`,
           main_prop: it.draft?.main_prop || '空手',
@@ -66,6 +86,7 @@ export default function InboxView({ dicts, onAccepted }) {
       setDraftEdits(map);
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }
 
@@ -85,6 +106,17 @@ export default function InboxView({ dicts, onAccepted }) {
   }, [filteredItems.length, activeIdx]);
 
   const currentItem = filteredItems[activeIdx] || null;
+  const currentSetImages = useMemo(() => {
+    if (!currentItem) return [];
+    if (Array.isArray(currentItem.all_images) && currentItem.all_images.length) return currentItem.all_images;
+    return currentItem.large_path || currentItem.thumb_path
+      ? [{ thumb_path: currentItem.thumb_path, large_path: currentItem.large_path || currentItem.thumb_path }]
+      : [];
+  }, [currentItem]);
+
+  useEffect(() => {
+    setPreviewImgIdx(0);
+  }, [currentItem?.id]);
 
   const counts = useMemo(
     () => ({
@@ -355,7 +387,16 @@ export default function InboxView({ dicts, onAccepted }) {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            disabled={refreshing || loading}
+            onClick={() => loadInbox({ shuffle: true })}
+            className="min-h-[40px] px-3.5 rounded-full bg-white hover:bg-[#FFF1F0] border border-[#E5DDD2] hover:border-[#E8554D] text-[#221F1D] hover:text-[#E8554D] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-55"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-[#E8554D]' : ''}`} />
+            {refreshing ? '换图中…' : '刷新换一批'}
+          </button>
           <button
             type="button"
             onClick={() => setShowIngestBar((v) => !v)}
@@ -562,18 +603,25 @@ export default function InboxView({ dicts, onAccepted }) {
           </div>
 
           <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
-            {/* 左：新抓候选真图 */}
+            {/* 左：新抓候选真图（支持套图缩略图切换预览） */}
             <div className="lg:col-span-5 space-y-2">
-              <div className="text-xs font-bold text-[#221F1D] flex items-center justify-between">
-                <span>🆕 新抓候选真图</span>
-                <span className="text-[11px] font-normal text-[#7A716A]">
+              <div className="text-xs font-bold text-[#221F1D] flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 flex-wrap">
+                  🆕 新抓候选真图
+                  {currentSetImages.length > 1 && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#FFF1F0] text-[#E8554D]">
+                      📚 套图 {currentSetImages.length} 张（一键整套入库）
+                    </span>
+                  )}
+                </span>
+                <span className="text-[11px] font-normal text-[#7A716A] shrink-0">
                   {currentItem.width}×{currentItem.height} · {currentItem.draft?.main_prop || '空手'} · {currentItem.draft?.posture_type || '站'}
                 </span>
               </div>
               <div className="aspect-[3/4] max-h-[440px] w-full rounded-[18px] overflow-hidden bg-[#F2ECE4] relative">
-                {currentItem.large_path || currentItem.thumb_path ? (
+                {currentSetImages[previewImgIdx]?.large_path || currentSetImages[0]?.thumb_path ? (
                   <img
-                    src={currentItem.large_path || currentItem.thumb_path}
+                    src={currentSetImages[previewImgIdx]?.large_path || currentSetImages[previewImgIdx]?.thumb_path || currentSetImages[0]?.large_path}
                     alt="新候选真图"
                     className="w-full h-full object-contain bg-[#F7F3EC]"
                   />
@@ -583,7 +631,28 @@ export default function InboxView({ dicts, onAccepted }) {
                 <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full text-[11px] bg-black/55 text-white">
                   {currentItem.source_channel} · {currentItem.dimension_type}
                 </span>
+                {currentSetImages.length > 1 && (
+                  <span className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-black/60 text-white">
+                    {previewImgIdx + 1} / {currentSetImages.length}
+                  </span>
+                )}
               </div>
+              {currentSetImages.length > 1 && (
+                <div className="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+                  {currentSetImages.map((img, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => setPreviewImgIdx(idx)}
+                      className={`w-14 h-18 rounded-lg overflow-hidden shrink-0 border-2 transition-all ${
+                        previewImgIdx === idx ? 'border-[#E8554D] scale-[1.03]' : 'border-transparent opacity-75 hover:opacity-100'
+                      }`}
+                    >
+                      <img src={img.thumb_path || img.large_path} alt={`套图 ${idx + 1}`} className="w-full h-full object-cover" />
+                    </button>
+                  ))}
+                </div>
+              )}
               {renderSourceMeta(currentItem)}
             </div>
 
@@ -703,7 +772,15 @@ export default function InboxView({ dicts, onAccepted }) {
                   </div>
                 )}
 
-                {/* Gemini 打标摘要 */}
+                {/* 原帖正文内容（如有） + Gemini 打标摘要 */}
+                {currentItem.note_content && (
+                  <div className="rounded-xl bg-[#FFFDF9] border border-[#EAE2D7] p-3 text-xs space-y-1">
+                    <div className="font-bold text-[#221F1D]">📝 原帖正文与拍摄干货</div>
+                    <p className="text-[#4A433D] leading-relaxed whitespace-pre-line max-h-28 overflow-y-auto">
+                      {currentItem.note_content}
+                    </p>
+                  </div>
+                )}
                 <div className="rounded-xl bg-[#FAF7F2]/70 border border-[#EFEAE2] p-3 text-xs space-y-1">
                   <div className="font-semibold text-[#4A433D]">
                     AI 打标草稿：{currentItem.draft?.main_prop || '空手'} · {currentItem.draft?.posture_type || '站'} · {currentItem.draft?.shot_type || '半身'}
@@ -812,7 +889,7 @@ export default function InboxView({ dicts, onAccepted }) {
                           : 'bg-[#221F1D] hover:bg-[#3A3532] text-white'
                       }`}
                     >
-                      <PlusCircle className="w-4 h-4" /> 添加新动作
+                      <PlusCircle className="w-4 h-4" /> {currentSetImages.length > 1 ? `整套添加 (${currentSetImages.length}张)` : '添加新动作'}
                     </button>
 
                     <button
@@ -825,7 +902,7 @@ export default function InboxView({ dicts, onAccepted }) {
                           : 'bg-[#FAF7F2] border border-[#E5DDD2] text-[#8A817A]'
                       }`}
                     >
-                      <Check className="w-4 h-4" /> 换上这张
+                      <Check className="w-4 h-4" /> {currentSetImages.length > 1 ? `换上这套 (${currentSetImages.length}张)` : '换上这张'}
                     </button>
                   </div>
                 );
@@ -849,6 +926,11 @@ export default function InboxView({ dicts, onAccepted }) {
                 <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/60 text-white text-[10px]">
                   {it.match_score}分
                 </span>
+                {Number(it.image_count || 1) > 1 && (
+                  <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-[#E8554D] text-white text-[10px] font-bold">
+                    套图 {it.image_count}张
+                  </span>
+                )}
               </div>
               <div className="flex-1 min-w-0 flex flex-col justify-between text-xs space-y-2">
                 <div className="space-y-1">
