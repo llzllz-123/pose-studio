@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { config } from './config.js';
+import { SEED_FIT_SCORES } from './seed/seedData.js';
 
 /**
  * 数据模型（v2.1）：
@@ -325,6 +326,20 @@ function runMigrations(database) {
   ensureColumn(database, 'discovery_inbox', 'extra_images_json', `TEXT NOT NULL DEFAULT '[]'`);
   database.exec(`CREATE INDEX IF NOT EXISTS idx_inbox_match ON discovery_inbox(review_status, match_tier, match_score DESC)`);
   database.exec(`CREATE INDEX IF NOT EXISTS idx_inbox_matched_pose ON discovery_inbox(matched_pose_id, review_status)`);
+
+  // 实景匹配契合矩阵空洞补全（INSERT OR IGNORE 仅填充缺失项，绝不覆盖用户后台已调分项）
+  const propMap = new Map(database.prepare('SELECT name, id FROM props').all().map((r) => [r.name, r.id]));
+  const sceneMap = new Map(database.prepare('SELECT name, id FROM scene_elements').all().map((r) => [r.name, r.id]));
+  if (propMap.size > 0 && sceneMap.size > 0) {
+    const insFit = database.prepare(
+      'INSERT OR IGNORE INTO fit_scores (prop_id, scene_element_id, score, reason) VALUES (?, ?, ?, ?)'
+    );
+    for (const [propName, sceneName, score, reason] of SEED_FIT_SCORES) {
+      const pid = propMap.get(propName);
+      const sid = sceneMap.get(sceneName);
+      if (pid && sid) insFit.run(pid, sid, score, reason);
+    }
+  }
 }
 
 export function getDb() {

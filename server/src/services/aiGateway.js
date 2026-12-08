@@ -116,6 +116,8 @@ export async function recognizeSceneImage(imageBuffer, mimeType = 'image/jpeg') 
   "elements": [{"name": "场景元素名", "confidence": 0.85}],
   "light": "顺光|逆光|侧光|阴天散射光|夜景灯光",
   "depth": "开阔|适中|狭窄",
+  "ground_usable": true,
+  "crowd_level": "空旷|适中|人多",
   "standing_points": ["可利用的站位点，如：台阶可坐、墙面可倚"],
   "style_guess": ["古风|现代|日系|法式|港风|电影感 中选 0-2 个"]
 }
@@ -123,7 +125,8 @@ export async function recognizeSceneImage(imageBuffer, mimeType = 'image/jpeg') 
 硬性规则：
 - elements 的 name 只能从以下受控词表中选择，禁止自创词：${allowedNames.join('、')}
 - 只输出照片中真实可见的元素，看不清、不存在的不要猜。
-- elements 按 confidence 从高到低排序，最多输出 6 个。`;
+- elements 按 confidence 从高到低排序，最多输出 6 个。
+- ground_usable：若地面明显潮湿、积水、泥泞或车流密集不适合坐/跪/卧，填 false，否则填 true。`;
 
   const schema = {
     type: 'OBJECT',
@@ -141,6 +144,8 @@ export async function recognizeSceneImage(imageBuffer, mimeType = 'image/jpeg') 
       },
       light: { type: 'STRING' },
       depth: { type: 'STRING' },
+      ground_usable: { type: 'BOOLEAN' },
+      crowd_level: { type: 'STRING' },
       standing_points: { type: 'ARRAY', items: { type: 'STRING' } },
       style_guess: { type: 'ARRAY', items: { type: 'STRING' } }
     },
@@ -159,6 +164,8 @@ export async function recognizeSceneImage(imageBuffer, mimeType = 'image/jpeg') 
     const elements = normalizeSceneElements(raw.elements, scenes);
     const light = LIGHTS.includes(raw.light) ? raw.light : '阴天散射光';
     const depth = DEPTHS.includes(raw.depth) ? raw.depth : '适中';
+    const groundUsable = raw.ground_usable === false ? false : true;
+    const crowdLevel = ['空旷', '适中', '人多'].includes(raw.crowd_level) ? raw.crowd_level : '适中';
     const standingPoints = Array.isArray(raw.standing_points)
       ? raw.standing_points.map((s) => String(s).trim()).filter(Boolean).slice(0, 4)
       : [];
@@ -179,6 +186,8 @@ export async function recognizeSceneImage(imageBuffer, mimeType = 'image/jpeg') 
       elements,
       light,
       depth,
+      ground_usable: groundUsable,
+      crowd_level: crowdLevel,
       standing_points: standingPoints,
       style_guess: styleGuess
     };
@@ -192,7 +201,9 @@ export async function recognizeSceneImage(imageBuffer, mimeType = 'image/jpeg') 
       elements: [],
       light: '阴天散射光',
       depth: '适中',
-      standing_points: ['环境照已保存，请直接点选下方场景元素标签开始算分'],
+      ground_usable: true,
+      crowd_level: '适中',
+      standing_points: ['环境照已保存，可直接点选一键场景套餐或下方场景标签开始算分'],
       style_guess: []
     };
   }

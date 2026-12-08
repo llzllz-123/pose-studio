@@ -205,14 +205,19 @@ apiRouter.post('/scene/recognize', upload.single('image'), async (req, res) => {
   });
 });
 
-// —— 确定性三维匹配接口（人物 × 道具 × 环境） ——
+// —— 确定性三维匹配接口（人物 × 道具 × 环境 + 焦段/地面/换一批避重） ——
 apiRouter.post('/match', async (req, res) => {
   const body = req.body || {};
-  const weights = loadWeights();
+  const baseWeights = loadWeights();
+  const weights =
+    body.relaxedMinPercent !== undefined && body.relaxedMinPercent !== null
+      ? { ...baseWeights, minPercentToShow: Math.max(0, Math.min(80, Number(body.relaxedMinPercent))) }
+      : baseWeights;
   const matchData = loadMatchData();
 
   const propNames = Array.isArray(body.propNames || body.props) ? body.propNames || body.props : [];
   const elements = Array.isArray(body.elements) ? body.elements : [];
+  const excludePoseIds = Array.isArray(body.excludePoseIds) ? body.excludePoseIds : [];
 
   const matched = matchPoses(
     {
@@ -221,7 +226,11 @@ apiRouter.post('/match', async (req, res) => {
       people: body.people || {},
       sourcePref: body.sourcePref || 'all',
       light: body.light || '',
-      depth: body.depth || ''
+      depth: body.depth || '',
+      lensMm: Number(body.lensMm || 0),
+      preferCarriedProps: Boolean(body.preferCarriedProps),
+      avoidGroundPostures: Boolean(body.avoidGroundPostures),
+      excludePoseIds
     },
     matchData,
     weights
@@ -251,6 +260,7 @@ apiRouter.post('/match', async (req, res) => {
       match_percent: r.match_percent,
       reason,
       hits: r.hits,
+      lens_hit: Boolean(r.lensHit),
       breakdown: r.breakdown,
       variant: r.variant || (d?.variant ? { id: d.variant.id, name: d.variant.name } : null),
       pose: d
@@ -259,6 +269,7 @@ apiRouter.post('/match', async (req, res) => {
 
   res.json({
     totalCandidates: matched.totalCandidates,
+    rhythmSummary: matched.rhythmSummary,
     excluded: matched.excluded,
     weightsUsed: weights,
     items

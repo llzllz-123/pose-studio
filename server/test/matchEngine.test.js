@@ -317,3 +317,124 @@ test('P1-4 (7)：空间狭窄长焦全身降权、仅真人偏好过滤二次元
   assert.deepEqual(res.results.map((r) => r.pose.id), ['WIDE', 'TELE'], '仅真人模式过滤二次元，狭窄空间长焦全身降权排后');
   assert.ok(res.results[0].raw_score > res.results[1].raw_score);
 });
+
+test('实景优化 (1)：穿搭与风格同义词归一化（JK/制服、Cosplay/幻想、古风→新中式/江南、汉服→红黑汉服）', () => {
+  const weights = loadWeights();
+  const data = makeData(
+    [
+      makePose({ id: 'JK1', name: '学院风JK站姿', propName: FREEHAND, fit_outfits: ['JK'], fit_styles: ['温柔'], fitScenes: ['台阶'], personal_rating: 4 }),
+      makePose({ id: 'GF1', name: '新中式执扇', propName: '扇子', fit_outfits: ['红黑汉服'], fit_styles: ['新中式'], fitScenes: ['长廊'], personal_rating: 4 })
+    ],
+    [
+      ['空手|台阶', 3],
+      ['扇子|长廊', 3]
+    ]
+  );
+
+  const jkRes = matchPoses(
+    { propNames: [], elements: [{ name: '台阶', confidence: 0.9 }], people: { outfit: 'JK/制服', style: '日系' } },
+    data,
+    weights
+  );
+  assert.ok(jkRes.results[0].breakdown.some((b) => b.label.includes('穿搭「JK/制服」适配')), 'JK/制服 应命中拆分后的 JK 标签');
+  assert.ok(jkRes.results[0].breakdown.some((b) => b.label.includes('风格「日系」适配')), '日系应命中同义词 温柔');
+
+  const gfRes = matchPoses(
+    { propNames: ['扇子'], elements: [{ name: '长廊', confidence: 0.9 }], people: { outfit: '汉服', style: '古风' } },
+    data,
+    weights
+  );
+  assert.ok(gfRes.results[0].breakdown.some((b) => b.label.includes('穿搭「汉服」适配')), '汉服应命中红黑汉服');
+  assert.ok(gfRes.results[0].breakdown.some((b) => b.label.includes('风格「古风」适配')), '古风应命中新中式');
+});
+
+test('实景优化 (2)：EXIF/手动焦段适配加减分 + 主动携带道具加权 + 地面防湿过滤 + 换一批避重', () => {
+  const weights = loadWeights();
+  const data = makeData(
+    [
+      makePose({ id: 'L35', name: '35mm广角站姿', propName: '扇子', posture_type: '站', focal_length: '35mm', fitScenes: ['长廊'], personal_rating: 4 }),
+      makePose({ id: 'L85', name: '85mm长焦站姿', propName: '扇子', posture_type: '站', focal_length: '85mm', fitScenes: ['长廊'], personal_rating: 4 }),
+      makePose({ id: 'SIT', name: '石阶跪坐姿', propName: '扇子', posture_type: '坐', focal_length: '35mm', fitScenes: ['长廊'], personal_rating: 5 }),
+      makePose({ id: 'FH', name: '空手倚柱', propName: FREEHAND, posture_type: '倚', focal_length: '35mm', fitScenes: ['长廊'], personal_rating: 4 })
+    ],
+    [
+      ['扇子|长廊', 3],
+      ['空手|长廊', 3]
+    ]
+  );
+
+  const res = matchPoses(
+    {
+      propNames: ['扇子'],
+      elements: [{ name: '长廊', confidence: 0.9 }],
+      lensMm: 35,
+      preferCarriedProps: true,
+      avoidGroundPostures: true
+    },
+    data,
+    weights
+  );
+
+  assert.equal(res.results.some((r) => r.pose.id === 'SIT'), false, '地面湿开启时坐/跪姿必须被过滤');
+  assert.ok(res.excluded.some((e) => e.id === 'SIT' && e.category === 'ground'), '被地面限制过滤的动作应标 category=ground');
+  assert.equal(res.results[0].pose.id, 'L35', '35mm 镜头 + 优先所携道具应让 35mm 持扇动作排第一');
+  assert.equal(res.results[0].lensHit, true);
+  assert.ok(res.results[0].raw_score > res.results.find((r) => r.pose.id === 'L85').raw_score, '焦段吻合得分应高于焦段跨度过大');
+  assert.ok(res.results[0].raw_score > res.results.find((r) => r.pose.id === 'FH').raw_score, '优先所带道具时扇子得分高于同分空手');
+
+  // 同场景换一批（排除第一批 L35）
+  const rotated = matchPoses(
+    {
+      propNames: ['扇子'],
+      elements: [{ name: '长廊', confidence: 0.9 }],
+      lensMm: 35,
+      preferCarriedProps: true,
+      avoidGroundPostures: true,
+      excludePoseIds: ['L35']
+    },
+    data,
+    weights
+  );
+  assert.equal(rotated.results.some((r) => r.pose.id === 'L35'), false, '换一批时 excludePoseIds 中动作不应重复出现');
+});
+
+test('实景优化 (3)：高频泛化场景词自动抑权 + 成片节奏景别均衡 + 动态百分比缩放', () => {
+  const weights = loadWeights();
+  // 1 个元素 vs 4 个元素的动态缩放合理性
+  assert.ok(toPercent(9.0, weights, 1) >= 70, '单元素高分应有合理高百分比，不再偏低');
+  assert.ok(toPercent(3.3, weights, 1) < 40, '单元素仅靠低契合分+评分不应虚高突破 40%');
+  assert.ok(toPercent(9.0, weights, 4) < toPercent(9.0, weights, 1), '多元素下同原始分百分比应更克制');
+
+  // 构造 32 个动作，其中 25 个带「草地」(>40% 泛化)，仅 3 个带「芦苇」(特征场景)
+  const poses = Array.from({ length: 32 }, (_, i) =>
+    makePose({
+      id: `G${String(i + 1).padStart(2, '0')}`,
+      name: `动作${i + 1}`,
+      propName: FREEHAND,
+      posture_type: i % 3 === 0 ? '站' : i % 3 === 1 ? '走' : '回眸',
+      shot_type: i % 3 === 0 ? '全身' : i % 3 === 1 ? '半身' : '特写',
+      fitScenes: i < 3 ? ['芦苇'] : i < 28 ? ['草地'] : ['古墙'],
+      personal_rating: 4
+    })
+  );
+  const data = makeData(poses, [
+    ['空手|芦苇', 3],
+    ['空手|草地', 3]
+  ]);
+  const res = matchPoses(
+    {
+      propNames: [],
+      elements: [
+        { name: '芦苇', confidence: 0.9 },
+        { name: '草地', confidence: 0.9 }
+      ]
+    },
+    data,
+    weights
+  );
+  // 命中稀缺特征场景「芦苇」的动作得分应高于命中泛化场景「草地」的动作
+  const reedScore = res.results.find((r) => r.pose.id === 'G01').raw_score;
+  const grassScore = res.results.find((r) => r.pose.id === 'G04').raw_score;
+  assert.ok(reedScore > grassScore, `特征场景「芦苇」得分(${reedScore}) 应高于泛化场景「草地」得分(${grassScore})`);
+  assert.ok(res.rhythmSummary && Object.keys(res.rhythmSummary.shots).length >= 2, 'Top6 应返回成片景别节奏摘要');
+});
